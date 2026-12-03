@@ -343,6 +343,31 @@ local function any_window_open(windows)
   return false
 end
 
+--- The status value a pending check compares.
+local function current_value(parsed, key)
+  if key == "widevane" then
+    return parsed.widevane
+  elseif key == "heat" then
+    return parsed.mode
+  end
+  return (parsed.features or {})[key]
+end
+
+--- One more refusal of key (the unit put it back to now). Returns true when
+--- this one makes it hidden.
+local function count_rejection(device, key, now)
+  local learned = device:get_field(LEARNED_FIELD) or {}
+  local before_hidden = rejected(device, key)
+  learned[key] = (learned[key] or 0) + 1
+  log.info(device.label .. ": unit put " .. key .. " back to " .. tostring(now) .. " (" .. learned[key] .. "x)")
+  device:set_field(LEARNED_FIELD, learned, { persist = true })
+  if not before_hidden and rejected(device, key) then
+    log.info(device.label .. ": " .. key .. " isn't supported by this unit; hiding it")
+    return true
+  end
+  return false
+end
+
 --- Remember a command whose result is judged over the next minute.
 --- Only while the unit is on in Cool or Heat and no window is open (the window
 --- function overrides settings), and never for "off".
@@ -362,16 +387,6 @@ local function expect(device, key, value, before)
       preset = last.preset, mode = last.mode, fan = last.fan }
   end
   device:set_field(PENDING_FIELD, pending)
-end
-
---- The status value a pending check compares.
-local function current_value(parsed, key)
-  if key == "widevane" then
-    return parsed.widevane
-  elseif key == "heat" then
-    return parsed.mode
-  end
-  return (parsed.features or {})[key]
 end
 
 --- Judge pending commands against a fresh status. Put back to the old value:
@@ -397,17 +412,15 @@ local function judge(device, parsed)
     elseif put_back and age < PUT_BACK_MIN_SECONDS then
       -- Too soon: the module may not have passed the command on yet (the
       -- 2 s and 7 s re-reads can still show the old value on a unit that
-      -- applies it slowly; the next regular poll decides).
+      -- applies it slowly; the next regular poll decides). Noted, so a new
+      -- command before then still counts it (settle_checks).
+      p.seen_back = true
     elseif put_back and age <= JUDGE_SECONDS then
       pending[key] = nil
-      local before_hidden = rejected(device, key)
-      learned[key] = (learned[key] or 0) + 1
-      log.info(device.label .. ": unit put " .. key .. " back to " .. tostring(now) .. " (" .. learned[key] .. "x)")
-      device:set_field(LEARNED_FIELD, learned, { persist = true })
-      if not before_hidden and rejected(device, key) then
-        log.info(device.label .. ": " .. key .. " isn't supported by this unit; hiding it")
+      if count_rejection(device, key, now) then
         changed_any = true
       end
+      learned = device:get_field(LEARNED_FIELD) or {}
     elseif age >= JUDGE_SECONDS then
       pending[key] = nil
       if now == p.value and learned[key] then
@@ -790,7 +803,34 @@ end
 --- Send commands (a list of {key, value}), then read the status back soon.
 --- check = { key, value, before } (optional): judge over the next minute
 --- whether the unit keeps it. Any command cancels earlier pending checks.
+--- A new command replaces the pending checks. One whose put-back was already
+--- seen, but too soon to count, still counts if the unit is still on the old
+--- value with nothing else changed: tapping through the options quickly (each
+--- put back within seconds) hides an unsupported control after LEARN_AFTER
+--- refusals instead of never being judged.
+local function settle_checks(device)
+  local pending, last = device:get_field(PENDING_FIELD), device:get_field(LAST_FIELD)
+  if not pending or not last or last.power ~= "on" or any_window_open(last.windows) then
+    return
+  end
+  local changed = false
+  for key, p in pairs(pending) do
+    local now = current_value(last, key)
+    local others_changed = last.preset ~= p.preset or last.fan ~= p.fan
+        or (key ~= "heat" and last.mode ~= p.mode)
+    if p.seen_back and now == p.before and not others_changed
+        and os.time() - p.at <= JUDGE_SECONDS and count_rejection(device, key, now) then
+      changed = true
+    end
+  end
+  if changed then
+    emit_supported(device)
+    device:set_field("profile_due", true)
+  end
+end
+
 local function send(driver, device, commands, check)
+  settle_checks(device)
   device:set_field(PENDING_FIELD, nil)
   local ip = resolve_ip(driver, device, false)
   if not ip then
