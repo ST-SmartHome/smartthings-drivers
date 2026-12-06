@@ -65,7 +65,23 @@ end
 local function find_light_child(driver, parent)
   local expected_dni = light_child_dni(parent)
   for _, d in pairs(driver:get_devices()) do
-    if d.device_network_id == expected_dni then
+    if d.device_network_id == expected_dni
+        and (d.parent_device_id == nil or d.parent_device_id == parent.id) then
+      return d
+    end
+  end
+  return nil
+end
+
+--- A light device with this fan's light DNI that belongs to another
+--- (deleted) fan: left over when a fan is removed and found again by
+--- discovery under the same DNI. It can't be controlled (no parent), so it
+--- is replaced rather than adopted.
+local function find_orphan_light(driver, parent)
+  local expected_dni = light_child_dni(parent)
+  for _, d in pairs(driver:get_devices()) do
+    if d.device_network_id == expected_dni and d.parent_device_id ~= nil
+        and d.parent_device_id ~= parent.id then
       return d
     end
   end
@@ -502,8 +518,35 @@ local function send_dp(driver, device, dps, refresh_after)
     end
   end
   local label = tostring(parent.label)
+
+  -- Recorded before the guard below, so even a refused command supersedes
+  -- an older queued write for the same DP (the last command wins).
+  write_sequence = write_sequence + 1
+  local seq = write_sequence
+  local desired = desired_dps[parent.id] or {}
+  desired_dps[parent.id] = desired
+  for dp, _ in pairs(dps) do
+    desired[dp] = seq
+  end
+  -- The DPs of this command no newer command has replaced. A newer command
+  -- for one DP (a plain "on" after a speed change) only drops that DP; the
+  -- rest (the new speed) is still sent.
+  local function current_dps()
+    local now, any = {}, false
+    for dp, value in pairs(dps) do
+      if desired[dp] == seq then
+        now[dp] = value
+        any = true
+      end
+    end
+    return any and now or nil
+  end
+  local function is_current()
+    return current_dps() ~= nil
+  end
+
   -- Not sent while the settings are clearly wrong or a wrong key is backing
-  -- off (it would retry against e.g. the placeholder IP for up to 45 s).
+  -- off (it would retry for up to 25 s against a fan that can't answer).
   local problem = settings_problem(s)
   if problem then
     log.warn("Skyfan DC command not sent (" .. label .. "): " .. problem)
@@ -515,43 +558,34 @@ local function send_dp(driver, device, dps, refresh_after)
     return
   end
 
-  write_sequence = write_sequence + 1
-  local seq = write_sequence
-  local desired = desired_dps[parent.id] or {}
-  desired_dps[parent.id] = desired
-  for dp, _ in pairs(dps) do
-    desired[dp] = seq
-  end
-  local function is_current()
-    for dp, _ in pairs(dps) do
-      if desired[dp] ~= seq then
-        return false
-      end
-    end
-    return true
-  end
-  local wanted = (require "dkjson").encode(dps)
+  local json = require "dkjson"
 
   parent.thread:queue_event(function()
     local ok, err = pcall(function()
       local deadline = os.time() + WRITE_DEADLINE_SECONDS
+      local wanted = json.encode(dps)
       for attempt = 1, WRITE_MAX_ATTEMPTS do
-        if not is_current() then
+        local now = current_dps()
+        if not now then
           log.info(string.format("Skyfan DC write %s superseded by a newer command (%s)", wanted, label))
           return
         end
-        local sent, send_err = TuyaClient.set_dps(s.ip, s.local_key, s.device_id, dps, 5)
+        wanted = json.encode(now)
+        local sent, send_err = TuyaClient.set_dps(s.ip, s.local_key, s.device_id, now, 5)
         if sent then
           socket.sleep(VERIFY_DELAY_SECONDS)
           local status, query_err = query_with_retry(s, label, is_current)
           if status then
+            -- The read proves the fan is reachable: online again, so its
+            -- light device isn't left online while the fan shows offline.
+            mark_online(parent)
             apply_all_status(driver, parent, status)
-            if dps_match(dps, status) then
+            if dps_match(now, status) then
               log.info(string.format("Skyfan DC write %s verified on attempt %d (%s)", wanted, attempt, label))
               return
             end
             log.warn(string.format("Skyfan DC write %s not applied (read back %s), attempt %d/%d (%s)",
-              wanted, (require "dkjson").encode(status), attempt, WRITE_MAX_ATTEMPTS, label))
+              wanted, json.encode(status), attempt, WRITE_MAX_ATTEMPTS, label))
           elseif query_err == "superseded" then
             log.info(string.format("Skyfan DC write %s superseded during verification (%s)", wanted, label))
             return
@@ -742,6 +776,18 @@ local function ensure_light_child(driver, device, dps)
     device:set_field(PROBED_NO_LIGHT_FIELD, nil, { persist = true })
     ensure_correct_profile(driver, device)
   end
+  -- A leftover light device of a deleted fan holds this DNI: remove it
+  -- first (creation would fail with "DNI already exists"); the next poll
+  -- creates a proper one.
+  local orphan = dps["15"] ~= nil and find_orphan_light(driver, device) or nil
+  if orphan then
+    if type(driver.try_delete_device) == "function" then
+      local ok, res, err = pcall(driver.try_delete_device, driver, orphan.id)
+      log.info("Skyfan DC removing a leftover light device of a deleted fan: " .. tostring(orphan.label)
+        .. ((not ok or err ~= nil) and (" failed: " .. tostring(err or res)) or " (requested)"))
+    end
+    return
+  end
   if dps["15"] == nil then
     if device:get_field(PROBED_NO_LIGHT_FIELD) ~= true then
       log.info("Skyfan DC " .. tostring(device.label) .. " reports no light (no DP 15); not creating a light device")
@@ -776,16 +822,21 @@ end
 
 
 --- Removes this fan's light device. Called only when the user turns No Physical Light on.
+local LIGHT_DELETE_REQUESTED_FIELD = "light_delete_requested_at"
+local no_delete_api_logged = false
+
 local function delete_light_child(driver, device)
   local child = find_light_child(driver, device)
   if not child then
     return
   end
+  device:set_field(LIGHT_DELETE_REQUESTED_FIELD, os.time())
   if type(driver.try_delete_device) == "function" then
-    local ok, err = pcall(driver.try_delete_device, driver, child.id)
+    local ok, res, err = pcall(driver.try_delete_device, driver, child.id)
     log.info("Skyfan DC No Physical Light is on: deleting " .. tostring(child.label)
-      .. " (" .. tostring(ok) .. (err and (", " .. tostring(err)) or "") .. ")")
-  else
+      .. ((not ok or err ~= nil) and (" failed: " .. tostring(err or res)) or " (requested)"))
+  elseif not no_delete_api_logged then
+    no_delete_api_logged = true
     local names = {}
     for _, t in ipairs({ driver, getmetatable(driver) and getmetatable(driver).__index or {} }) do
       if type(t) == "table" then
@@ -810,7 +861,11 @@ local delete_api_logged = false
 after_successful_poll = function(driver, device, dps)
   if not is_light_child(device) and device:get_field(USER_NO_LIGHT_FIELD) == true
       and device.preferences and device.preferences.noLight and find_light_child(driver, device) then
-    delete_light_child(driver, device)
+    -- Rate-limited: the platform deletes asynchronously.
+    local last = device:get_field(LIGHT_DELETE_REQUESTED_FIELD)
+    if not last or os.time() - last >= 300 then
+      delete_light_child(driver, device)
+    end
     return
   end
   ensure_light_child(driver, device, dps)
@@ -916,8 +971,9 @@ local function device_removed(driver, device)
   if not is_light_child(device) then
     local child = find_light_child(driver, device)
     if child and type(driver.try_delete_device) == "function" then
-      log.info("Skyfan DC fan removed: deleting its light device " .. tostring(child.label))
-      pcall(driver.try_delete_device, driver, child.id)
+      local ok, res, err = pcall(driver.try_delete_device, driver, child.id)
+      log.info("Skyfan DC fan removed: deleting its light device " .. tostring(child.label)
+        .. ((not ok or err ~= nil) and (" failed: " .. tostring(err or res)) or " (requested)"))
     end
   end
   log.info("Skyfan DC device removed: " .. device.id)

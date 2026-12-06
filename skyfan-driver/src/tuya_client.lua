@@ -113,10 +113,11 @@ local function send35(ip, local_key, command, plaintext, timeout_sec)
     end
     local reply_command, reply = Tuya35.decode(frame, session_key)
     if not reply_command then
-      sock:close()
-      return nil, reply, true
-    end
-    if reply_command == command then
+      -- The handshake already proved the key, so a frame this session key
+      -- can't read (e.g. a push under the local key) is skipped, and never
+      -- reported as "decrypt failed" (which would mean a wrong key).
+      log.debug("Skyfan DC at " .. ip .. ": skipping an unreadable 3.5 frame (" .. tostring(reply) .. ")")
+    elseif reply_command == command then
       sock:close()
       return Tuya35.parse_payload(reply), nil, true
     end
@@ -197,7 +198,7 @@ local function query_status33(ip, local_key, device_id, timeout_sec)
       return nil, "decrypt failed: garbled reply (wrong local key?)"
     end
     local lower = text:lower()
-    if lower:find("unvalid", 1, true) or lower:find("invalid", 1, true) then
+    if lower:find("unvalid", 1, true) or lower:find("invalid", 1, true) or lower:find("error", 1, true) then
       return nil, "fan rejected the request (wrong Device ID?): " .. text:sub(1, 60)
     end
     return nil, "reply was not a status (" .. text:sub(1, 40) .. ")"
@@ -270,9 +271,12 @@ function TuyaClient.query_status(ip, local_key, device_id, timeout_sec)
       return dps35
     end
     log.debug("3.5 attempt at " .. ip .. " failed too: " .. tostring(err35))
-    -- The fan answered the 3.5 handshake but its HMAC didn't verify: a 3.5
-    -- fan with the wrong local key, not a network problem.
-    if not handshake_ok and tostring(err35):find("HMAC", 1, true) then
+    -- The fan answered the 3.5 handshake but its reply couldn't be
+    -- decrypted (a wrong key fails the GCM tag check before the HMAC is
+    -- compared) or its HMAC didn't verify: a 3.5 fan with the wrong local
+    -- key, not a network problem. Only a real 3.5 frame can fail this way.
+    if not handshake_ok and (tostring(err35):find("3.5 decrypt failed", 1, true)
+        or tostring(err35):find("HMAC", 1, true)) then
       return nil, err35
     end
   end

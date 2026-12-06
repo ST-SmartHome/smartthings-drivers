@@ -75,15 +75,23 @@ local function pkcs7_unpad(data)
   return data:sub(1, n - pad)
 end
 
+--- lockbox's PKCS7 pads with the wrong byte value (it counts the whole
+--- message, not the last block), so padding is added here by hand instead
+--- (standard PKCS7, as tinytuya sends) and lockbox adds none.
+local function no_padding()
+  return function() return nil end
+end
+
 --- AES-128-ECB encrypt with PKCS7 padding. `key` and `data` are raw byte strings.
 local function aes_ecb_encrypt(key, data)
   local cipher = ECBMode.Cipher()
     .setKey(Array.fromString(key))
     .setBlockCipher(AES128)
-    .setPadding(PKCS7)
+    .setPadding(no_padding)
     .init()
 
-  cipher.update(Stream.fromString(data))
+  local pad = 16 - (#data % 16)
+  cipher.update(Stream.fromString(data .. string.rep(string.char(pad), pad)))
   cipher.finish()
   return Array.toString(cipher.asBytes())
 end
@@ -201,8 +209,11 @@ function Tuya.decode(data, local_key)
   end
 
   local ok2, parsed = pcall(json.decode, decrypted)
-  if not ok2 or not parsed then
-    -- Some responses (e.g. bare ACKs) aren't JSON — return the raw string.
+  if not ok2 or type(parsed) ~= "table" then
+    -- Some responses (e.g. bare ACKs) aren't JSON objects — return the raw
+    -- string. dkjson reads only the leading value, so wrong-key garbage that
+    -- starts with a digit would otherwise come back as a number and escape
+    -- the garbled-reply check.
     return {command = command, payload = decrypted}
   end
 
