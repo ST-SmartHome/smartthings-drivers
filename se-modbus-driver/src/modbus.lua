@@ -17,6 +17,9 @@ local function u16(hi, lo)
 end
 
 local function build_request(transaction_id, unit_id, start_addr, quantity)
+  if start_addr < 0 or quantity < 1 or start_addr + quantity - 1 > 0xFFFF then
+    return nil
+  end
   local pdu = string.pack(">BHH", 0x03, start_addr, quantity)
   local length = #pdu + 1 -- + unit id byte
   local mbap = string.pack(">HHHB", transaction_id, 0x0000, length, unit_id)
@@ -44,8 +47,17 @@ end
 --- wire address, i.e. documented_address - 40001 style offsets already applied).
 --- Returns a table of raw 16-bit register values (unsigned), or nil+error.
 function Modbus:read_holding_registers(start_addr, quantity)
+  -- After a reply was only partly read, the rest of it is still on the
+  -- socket and would be parsed as the next reply's header: the session's
+  -- remaining reads fail at once instead (the next poll reconnects).
+  if self.broken then
+    return nil, "connection unusable after an incomplete reply (" .. self.broken .. ")"
+  end
   self.tid = (self.tid + 1) % 0xFFFF
   local request = build_request(self.tid, self.unit_id or 1, start_addr, quantity)
+  if not request then
+    return nil, string.format("register range %s+%s is outside 0..65535", tostring(start_addr), tostring(quantity))
+  end
 
   local sent, send_err = self.sock:send(request)
   if not sent then
@@ -54,22 +66,28 @@ function Modbus:read_holding_registers(start_addr, quantity)
 
   local pdu
   for _ = 0, MAX_STALE_REPLIES do
-    local header, header_err = self.sock:receive(7)
+    local header, header_err, partial = self.sock:receive(7)
     if not header then
+      if partial and #partial > 0 then
+        self.broken = "header cut off"
+      end
       return nil, "header receive failed: " .. tostring(header_err)
     end
     local resp_tid, proto_id, length = string.unpack(">HHHB", header)
     if proto_id ~= 0x0000 then
+      self.broken = "bad protocol id"
       return nil, "unexpected protocol id: " .. tostring(proto_id)
     end
     -- At least unit id, function code and one more byte; a smaller length
     -- would read nothing (or ask receive for a negative count).
     if length < 3 then
+      self.broken = "bad length"
       return nil, "Modbus reply header too short (length " .. tostring(length) .. ")"
     end
 
     local body, pdu_err = self.sock:receive(length - 1)
     if not body then
+      self.broken = "reply body cut off"
       return nil, "pdu receive failed: " .. tostring(pdu_err)
     end
     if resp_tid == self.tid then
@@ -147,10 +165,22 @@ function Modbus.to_int16(raw)
 end
 
 --- Applies a SunSpec scale factor register (a signed int16, typically -5..0)
---- to a raw value: real_value = raw_value * 10^SF
+--- to a raw value: real_value = raw_value * 10^SF. nil when the scale factor
+--- is "not implemented" (0x8000) or garbled (outside -10..10), or the result
+--- isn't a finite number: those would show as a real 0, inf or NaN.
 function Modbus.apply_scale_factor(raw_value, sf_raw)
+  if raw_value == nil or sf_raw == nil then
+    return nil
+  end
   local sf = Modbus.to_int16(sf_raw)
-  return raw_value * (10 ^ sf)
+  if sf < -10 or sf > 10 then
+    return nil
+  end
+  local v = raw_value * (10 ^ sf)
+  if v ~= v or v == math.huge or v == -math.huge then
+    return nil
+  end
+  return v
 end
 
 return Modbus

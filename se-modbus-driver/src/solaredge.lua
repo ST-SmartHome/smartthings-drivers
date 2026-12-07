@@ -109,12 +109,12 @@ local function scaled_unsigned16(regs, value_offset, sf_offset)
   return Modbus.apply_scale_factor(regs[value_offset], regs[sf_offset])
 end
 
---- A meter phase voltage, or 0 for SunSpec's "not implemented" values: scaled,
---- those would look like real voltages (0x8000 at SF -2 is 327.68 V).
+--- A meter phase voltage, or nil for SunSpec's "not implemented" values:
+--- scaled, those would look like real voltages (0x8000 at SF -2 is 327.68 V).
 local function phase_voltage(regs, value_offset, sf_offset)
   local raw = regs[value_offset]
   if raw == 0x8000 or raw == 0xFFFF then
-    return 0
+    return nil
   end
   return scaled_unsigned16(regs, value_offset, sf_offset)
 end
@@ -140,7 +140,11 @@ local function abs_or_nil(v)
 end
 
 local function scaled_u32(regs, hi_offset, lo_offset, sf_offset)
-  return Modbus.apply_scale_factor(Modbus.registers_to_u32(regs[hi_offset], regs[lo_offset]), regs[sf_offset])
+  local raw = Modbus.registers_to_u32(regs[hi_offset], regs[lo_offset])
+  if raw == 0xFFFFFFFF then
+    return nil -- "not accumulated" / not implemented
+  end
+  return Modbus.apply_scale_factor(raw, regs[sf_offset])
 end
 
 -- SolarEdge battery (StorEdge / hybrid) block. Not SunSpec: SolarEdge's own
@@ -191,8 +195,14 @@ end
 local function uint32_le(regs, idx)
   local lo, hi = regs[idx], regs[idx + 1]
   if lo == nil or hi == nil then return nil end
-  return (hi << 16) | lo
+  local v = (hi << 16) | lo
+  if v == 0xFFFFFFFF then return nil end -- not implemented
+  return v
 end
+
+-- Rated-energy bit patterns that mean "no battery": 0.0, -0.0, NaN, and
+-- 0xFF7FFFFF (-3.4e38, what this SE5000AU without a battery returns).
+local NO_BATTERY_BITS = { [0x00000000] = true, [0x80000000] = true, [0x7FC00000] = true, [0xFF7FFFFF] = true }
 
 --- Reads battery 1 over an already-open session. Returns the battery table,
 --- or nil plus "absent" (a clean "no battery": a Modbus exception on this
@@ -203,18 +213,26 @@ end
 local function read_battery(client)
   local regs, err = client:read_holding_registers(BATTERY1_READ_START, BATTERY_READ_COUNT)
   if not regs then
-    log.debug("SolarEdge: no battery block (" .. tostring(err) .. ")")
-    return nil, tostring(err):find("exception", 1, true) and "absent" or "error"
+    -- Only "illegal data address" (exception 2) says the block isn't
+    -- there; busy, gateway and other exceptions, and timeouts, say nothing.
+    local absent = tostring(err) == "modbus exception code 2"
+    if absent then
+      log.debug("SolarEdge: no battery block (" .. tostring(err) .. ")")
+    else
+      log.info("SolarEdge: battery block not read (" .. tostring(err) .. ")")
+    end
+    return nil, absent and "absent" or "error"
   end
-  local rated = float32_le(regs, BATT_IDX.RATED_ENERGY)
   -- A real battery's rated energy is roughly 1-200 kWh. Zero or "not
-  -- implemented" means no battery; any other value outside that range is a
-  -- garbled read (one after a driver update once put a battery-less
-  -- inverter on the battery profile, 2026-10-10).
-  if not rated or rated == 0 then
+  -- implemented" means no battery; any other value (outside that range,
+  -- infinite, absurd) is a garbled read (one after a driver update once
+  -- put a battery-less inverter on the battery profile, 2026-10-10).
+  local rated_bits = (regs[BATT_IDX.RATED_ENERGY + 1] << 16) | regs[BATT_IDX.RATED_ENERGY]
+  if NO_BATTERY_BITS[rated_bits] then
     return nil, "absent"
   end
-  if rated < 1000 or rated > 200000 then
+  local rated = float32_le(regs, BATT_IDX.RATED_ENERGY)
+  if not rated or rated < 1000 or rated > 200000 then
     return nil, "error"
   end
   local status = uint32_le(regs, BATT_IDX.STATUS)
@@ -246,28 +264,38 @@ SolarEdge._meter_offset = METER_OFFSET
 --- Reads and parses one full sample from the inverter.
 --- Returns { power_w, energy_wh, dc_voltage, dc_current_a, dc_power_w, temp_c, status, status_name }
 --- or nil + error string.
+local read_session
+
 function SolarEdge.read(ip, port, unit_id, timeout_sec)
   local client, err = Modbus.connect(ip, port, timeout_sec)
   if not client then
     return nil, err
   end
   client:set_unit_id(unit_id)
+  -- The inverter takes one Modbus connection at a time: whatever happens
+  -- in the session (even an unexpected error), the connection is closed.
+  local ok, reading, read_err = pcall(read_session, client)
+  client:close()
+  if not ok then
+    return nil, "reading the inverter failed: " .. tostring(reading)
+  end
+  return reading, read_err
+end
+
+read_session = function(client)
 
   local model_addr, model_length, model_id = SunSpec.find_model(client, INVERTER_MODEL_IDS)
   if not model_addr then
-    client:close()
     return nil, "SunSpec model lookup failed: " .. tostring(model_length) -- model_length holds the error string on failure
   end
 
   if model_length < READ_COUNT then
-    client:close()
     return nil, string.format("inverter model %d is shorter (%d registers) than expected (need %d) — offset table may not match this firmware",
       model_id, model_length, READ_COUNT)
   end
 
   local regs, read_err = client:read_holding_registers(model_addr, READ_COUNT)
   if not regs then
-    client:close()
     return nil, "failed reading inverter model data: " .. tostring(read_err)
   end
 
@@ -301,7 +329,6 @@ function SolarEdge.read(ip, port, unit_id, timeout_sec)
   -- Battery is optional hardware, read in the same single session for the
   -- same one-connection-at-a-time reason as the meter. Read-only.
   local battery, battery_state = read_battery(client)
-  client:close()
 
   -- nil = "not implemented" (e.g. while the inverter wakes up): not shown.
   local power_w = signed16_or_nil(regs, OFFSET.AC_POWER, OFFSET.AC_POWER_SF)
@@ -325,6 +352,13 @@ function SolarEdge.read(ip, port, unit_id, timeout_sec)
   end
 
   local status = regs[OFFSET.STATUS]
+  -- "Not implemented" power while the inverter isn't producing (asleep,
+  -- off, starting, faulted) is 0 W, so tiles and Routines don't keep the
+  -- last daytime value. While producing (MPPT, throttled) it stays unknown.
+  if status ~= 4 and status ~= 5 then
+    if power_w == nil and regs[OFFSET.AC_POWER] == 0x8000 then power_w = 0 end
+    if dc_power_w == nil and regs[OFFSET.DC_POWER] == 0x8000 then dc_power_w = 0 end
+  end
 
   local grid_power_w, grid_exported_wh, grid_imported_wh = nil, nil, nil
   local grid_phases, grid_phase_one = nil, nil
@@ -332,7 +366,7 @@ function SolarEdge.read(ip, port, unit_id, timeout_sec)
     local va = phase_voltage(meter_regs, METER_OFFSET.PHV_A, METER_OFFSET.V_SF)
     local vb = phase_voltage(meter_regs, METER_OFFSET.PHV_B, METER_OFFSET.V_SF)
     local vc = phase_voltage(meter_regs, METER_OFFSET.PHV_C, METER_OFFSET.V_SF)
-    if vb > THREE_PHASE_MIN_V and vc > THREE_PHASE_MIN_V and vb < 1000 and vc < 1000 then
+    if (vb or 0) > THREE_PHASE_MIN_V and (vc or 0) > THREE_PHASE_MIN_V and vb < 1000 and vc < 1000 then
       grid_phases = {
         -- nil entries: "not implemented" on that phase (not shown).
         power = {

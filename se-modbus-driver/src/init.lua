@@ -24,13 +24,23 @@ local OFFLINE_AFTER_FAILURES = 3
 local GONE_AFTER_SECONDS = 24 * 3600
 local BATTERY_ABSENT_SINCE_FIELD = "battery_absent_since"
 local PHASES_ABSENT_SINCE_FIELD = "phases_absent_since"
+-- Time of the latest clean "not there" read. A gap of more than a few poll
+-- intervals since it (an outage, failed reads, the driver not running, a
+-- clock jump) starts the 24 h window again, so it only ever spans clean
+-- reads.
+local BATTERY_ABSENT_LAST_FIELD = "battery_absent_last"
+local PHASES_ABSENT_LAST_FIELD = "phases_absent_last"
+local ABSENT_GAP_POLLS = 3
+-- Set by apply_profile: the infoChanged that the switch fires polls once so
+-- the new sections fill straight away.
+local PROFILE_SWITCHED_FIELD = "profile_switched"
+local TOTAL_FIELDS = { "last_energy_wh", "last_exported_wh", "last_imported_wh" }
 -- The profiles' default IP: still set means the real one was never entered.
 local PLACEHOLDER_IP = "192.168.1.100"
 -- Profile per detected hardware. Non-battery single-phase installs stay
--- on CURRENT_PROFILE. Three-phase needs 3 polls in a row, is persisted and
--- only ever switches ON.
--- The battery needs 3 polls in a row to switch on and 60 polls in a row
--- without one to switch off again, so it can't oscillate.
+-- on CURRENT_PROFILE. The battery and three-phase each need 3 polls in a
+-- row to switch on (persisted), and switch off only after GONE_AFTER_SECONDS
+-- of clean "not there" reads with no gap, so they can't oscillate.
 local CURRENT_PROFILE = "solaredge-inverter.v8"
 local BATTERY_PROFILE = "solaredge-inverter-battery.v4"
 local THREE_PHASE_PROFILE = "solaredge-inverter-3ph.v4"
@@ -72,6 +82,31 @@ local BATTERY_STORAGE_CAP = capabilities["aboutisland47519.batteryStorage"]
 local function apply_profile(device, target)
   device:try_update_metadata({ profile = target })
   device:set_field(APPLIED_PROFILE_FIELD, target, { persist = true })
+  device:set_field(PROFILE_SWITCHED_FIELD, true)
+end
+
+--- Sets a persisted field to nil only when it holds something, so a
+--- steady state doesn't write the hub's datastore on every poll.
+local function clear_persisted(device, field)
+  if device:get_field(field) ~= nil then
+    device:set_field(field, nil, { persist = true })
+  end
+end
+
+--- Records a clean "not there" read for the battery or the three-phase
+--- rows and returns how long they have been absent without a gap. The
+--- window restarts after a gap of more than ABSENT_GAP_POLLS poll
+--- intervals, or if the clock went backwards.
+local function absent_for(device, since_field, last_field, poll_interval)
+  local now = os.time()
+  local since = device:get_field(since_field)
+  local last = device:get_field(last_field)
+  if not since or not last or now < last or now - last > ABSENT_GAP_POLLS * poll_interval + 60 then
+    since = now
+    device:set_field(since_field, since, { persist = true })
+  end
+  device:set_field(last_field, now, { persist = true })
+  return now - since
 end
 
 --- Whether the device's actual profile has the sections its flags call for
@@ -85,16 +120,32 @@ local function profile_matches(device)
 end
 
 --- A lifetime total for display: nil if missing, zero (SunSpec "not
---- accumulated") or lower than the last one shown (a garbled read).
+--- accumulated"), not a finite number, lower than the last one shown or an
+--- impossible jump above it (a garbled read). A lower or much higher value
+--- that repeats on CONFIRM_TOTAL_POLLS polls in a row is real (another
+--- inverter or meter, a replaced unit) and becomes the new baseline.
+local CONFIRM_TOTAL_POLLS = 3
 local function steady_total(device, field, value)
-  if not value or value <= 0 then
+  if not value or value ~= value or value == math.huge or value <= 0 then
     return nil
   end
   local last = device:get_field(field)
-  if last and value < last then
-    log.warn(string.format("SolarEdge: %s went backwards (%.0f after %.0f), not shown", field, value, last))
-    return nil
+  local pending_field = field .. "_pending"
+  if last and (value < last or value - last > math.max(100000, last * 0.1)) then
+    local p = device:get_field(pending_field)
+    local n = 1
+    if p and math.abs(value - p.value) <= math.max(1000, p.value * 0.01) then
+      n = p.count + 1
+    end
+    if n < CONFIRM_TOTAL_POLLS then
+      device:set_field(pending_field, { value = value, count = n })
+      log.warn(string.format("SolarEdge: %s jumped (%.0f after %.0f), not shown unless it repeats (%d/%d)",
+        field, value, last, n, CONFIRM_TOTAL_POLLS))
+      return nil
+    end
+    log.info(string.format("SolarEdge: %s is now %.0f (was %.0f), confirmed on %d polls", field, value, last, n))
   end
+  device:set_field(pending_field, nil)
   device:set_field(field, value)
   return value
 end
@@ -215,12 +266,16 @@ local function poll_once(driver, device)
     -- Grid meter is optional hardware — nil means this installation doesn't
     -- have one wired up (or it wasn't readable this cycle), not an error.
     local grid = device.profile.components.grid
-    if grid and reading.grid_power_w then
-      log.info(string.format("SolarEdge grid meter (%s): %.1fW net (%s), %.1fkWh exported, %.1fkWh imported",
-        tostring(reading.meter_role or "role not reported"),
-        reading.grid_power_w, reading.grid_power_w >= 0 and "exporting" or "importing",
-        reading.grid_exported_wh / 1000.0, reading.grid_imported_wh / 1000.0))
-      device:emit_component_event(grid, capabilities.powerMeter.power({ value = reading.grid_power_w, unit = "W" }))
+    if grid and reading.meter_read then
+      local gp = reading.grid_power_w
+      log.info(string.format("SolarEdge grid meter (%s): %sW net (%s), %skWh exported, %skWh imported",
+        tostring(reading.meter_role or "role not reported"), fmt("%.1f", gp),
+        gp and (gp >= 0 and "exporting" or "importing") or "not reported",
+        fmt("%.1f", reading.grid_exported_wh and reading.grid_exported_wh / 1000.0),
+        fmt("%.1f", reading.grid_imported_wh and reading.grid_imported_wh / 1000.0)))
+      if gp then
+        device:emit_component_event(grid, capabilities.powerMeter.power({ value = gp, unit = "W" }))
+      end
       -- Whole kWh: lifetime totals in the thousands wrap their tile otherwise.
       local exported = steady_total(device, "last_exported_wh", reading.grid_exported_wh)
       local imported = steady_total(device, "last_imported_wh", reading.grid_imported_wh)
@@ -240,15 +295,18 @@ local function poll_once(driver, device)
     if device:get_field(THREE_PHASE_FIELD) then
       -- Removed again after GONE_AFTER_SECONDS of meter reads without B/C
       -- voltage (e.g. phantom voltage on unconnected inputs set it once).
-      if ph or not reading.meter_read then
-        device:set_field(PHASES_ABSENT_SINCE_FIELD, nil, { persist = true })
-      else
-        local since = device:get_field(PHASES_ABSENT_SINCE_FIELD)
-        if not since then
-          device:set_field(PHASES_ABSENT_SINCE_FIELD, os.time(), { persist = true })
-        elseif os.time() - since >= GONE_AFTER_SECONDS then
+      -- Only a meter read with real voltage on L1 counts as "single phase";
+      -- a failed or blank meter read says nothing either way.
+      if ph then
+        clear_persisted(device, PHASES_ABSENT_SINCE_FIELD)
+        clear_persisted(device, PHASES_ABSENT_LAST_FIELD)
+      elseif reading.meter_read and one and one.voltage and one.voltage > 50 then
+        if absent_for(device, PHASES_ABSENT_SINCE_FIELD, PHASES_ABSENT_LAST_FIELD,
+            get_settings(device).poll_interval) >= GONE_AFTER_SECONDS then
           device:set_field(THREE_PHASE_FIELD, nil, { persist = true })
-          device:set_field(PHASES_ABSENT_SINCE_FIELD, nil, { persist = true })
+          device:set_field(PHASES_SEEN_FIELD, 0)
+          clear_persisted(device, PHASES_ABSENT_SINCE_FIELD)
+          clear_persisted(device, PHASES_ABSENT_LAST_FIELD)
           log.info("SolarEdge: no voltage on phases B and C for 24 h, back to single phase (profile "
             .. target_profile(device) .. ")")
           apply_profile(device, target_profile(device))
@@ -269,7 +327,9 @@ local function poll_once(driver, device)
       if one.power then
         device:emit_component_event(grid, PHASE_CAPS[1].power({ value = round(one.power), unit = "W" }))
       end
-      device:emit_component_event(grid, PHASE_CAPS[1].voltage({ value = round(one.voltage, 1), unit = "V" }))
+      if one.voltage then
+        device:emit_component_event(grid, PHASE_CAPS[1].voltage({ value = round(one.voltage, 1), unit = "V" }))
+      end
       if one.current then
         device:emit_component_event(grid, PHASE_CAPS[1].current({ value = round(one.current, 1), unit = "A" }))
       end
@@ -295,7 +355,9 @@ local function poll_once(driver, device)
             if ph.power[i] then
               device:emit_component_event(gc, cap.power({ value = round(ph.power[i]), unit = "W" }))
             end
-            device:emit_component_event(gc, cap.voltage({ value = round(ph.voltage[i], 1), unit = "V" }))
+            if ph.voltage[i] then
+              device:emit_component_event(gc, cap.voltage({ value = round(ph.voltage[i], 1), unit = "V" }))
+            end
             if ph.current[i] then
               device:emit_component_event(gc, cap.current({ value = round(ph.current[i], 1), unit = "A" }))
             end
@@ -312,7 +374,8 @@ local function poll_once(driver, device)
     -- battery-less inverter for good (2026-10-10).
     local batt = reading.battery
     if batt then
-      device:set_field(BATTERY_ABSENT_SINCE_FIELD, nil, { persist = true })
+      clear_persisted(device, BATTERY_ABSENT_SINCE_FIELD)
+      clear_persisted(device, BATTERY_ABSENT_LAST_FIELD)
       if not device:get_field(HAS_BATTERY_FIELD) then
         local seen = (device:get_field(BATTERY_SEEN_FIELD) or 0) + 1
         device:set_field(BATTERY_SEEN_FIELD, seen)
@@ -367,12 +430,11 @@ local function poll_once(driver, device)
       device:set_field(BATTERY_SEEN_FIELD, 0)
       -- Only clean "no battery" reads count; a failed read says nothing.
       if device:get_field(HAS_BATTERY_FIELD) and reading.battery_state == "absent" then
-        local since = device:get_field(BATTERY_ABSENT_SINCE_FIELD)
-        if not since then
-          device:set_field(BATTERY_ABSENT_SINCE_FIELD, os.time(), { persist = true })
-        elseif os.time() - since >= GONE_AFTER_SECONDS then
+        if absent_for(device, BATTERY_ABSENT_SINCE_FIELD, BATTERY_ABSENT_LAST_FIELD,
+            get_settings(device).poll_interval) >= GONE_AFTER_SECONDS then
           device:set_field(HAS_BATTERY_FIELD, nil, { persist = true })
-          device:set_field(BATTERY_ABSENT_SINCE_FIELD, nil, { persist = true })
+          clear_persisted(device, BATTERY_ABSENT_SINCE_FIELD)
+          clear_persisted(device, BATTERY_ABSENT_LAST_FIELD)
           log.info("SolarEdge: no battery for 24 h, removing the battery section (profile "
             .. target_profile(device) .. ")")
           apply_profile(device, target_profile(device))
@@ -446,14 +508,29 @@ local function info_changed(driver, device, event, args)
   local old = args and args.old_st_store and args.old_st_store.preferences
   local new = device.preferences or {}
   if old then
-    local changed = false
+    local changed, other_inverter = false, false
     for _, key in ipairs({ "ipAddress", "modbusPort", "unitId", "pollInterval" }) do
       if old[key] ~= new[key] then
         changed = true
+        other_inverter = other_inverter or key ~= "pollInterval"
       end
     end
     if not changed then
+      -- The driver's own profile switch: poll once shortly, so the new
+      -- battery section or phase rows fill without waiting a full interval
+      -- (the in-progress guard stops it overlapping a scheduled poll).
+      if device:get_field(PROFILE_SWITCHED_FIELD) then
+        device:set_field(PROFILE_SWITCHED_FIELD, nil)
+        device.thread:call_with_delay(5, function() poll_once(driver, device) end)
+      end
       return
+    end
+    if other_inverter then
+      -- Another inverter (or meter) has its own lifetime totals.
+      for _, f in ipairs(TOTAL_FIELDS) do
+        device:set_field(f, nil)
+        device:set_field(f .. "_pending", nil)
+      end
     end
   end
   log.info("SolarEdge device preferences changed, restarting polling")
