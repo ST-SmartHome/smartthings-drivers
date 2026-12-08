@@ -4,6 +4,8 @@ local log = require "log"
 
 local discovery = require "discovery"
 local TuyaClient = require "tuya_client"
+-- DPs listed in the status query of a "device22" Tuya module.
+TuyaClient.device22_dps = { "20", "22", "60", "62", "63" }
 local socket = require "cosock.socket"
 
 -- Hunter Pacific DC fans (Aqua DC confirmed 2026-10-10). The WiFi module is
@@ -250,7 +252,9 @@ local function poll_once(driver, device)
     end
 
     local dps, query_err = TuyaClient.query_status(s.ip, s.local_key, s.device_id, 5)
-    if not dps and not is_key_error(query_err) then
+    -- A plain-text rejection is retried once too: only a repeated one
+    -- points at the settings.
+    if not dps and (not is_key_error(query_err) or tostring(query_err):find("fan rejected", 1, true)) then
       -- 2026-09-25: some fans reset the first connection after an idle
       -- gap but accept one made moments later (reproduced off-hub: RST,
       -- then OK 0.5s later), so retry once.
@@ -731,6 +735,16 @@ local function info_changed(driver, device, event, args)
   -- New settings get an immediate try, even during a wrong-key backoff.
   device:set_field(KEY_BACKOFF_UNTIL_FIELD, nil)
   device:set_field(FAILURES_FIELD, 0)
+  -- Saved connection settings: what was learned about the fan (protocol,
+  -- query variant) is learned again, e.g. after a module update to 3.5.
+  local prev = args and args.old_st_store and args.old_st_store.preferences
+  if prev and not is_light_child(device) then
+    local now = device.preferences or {}
+    if prev.ipAddress ~= now.ipAddress or prev.localKey ~= now.localKey or prev.deviceId ~= now.deviceId then
+      TuyaClient.forget(prev.ipAddress, prev.deviceId)
+      TuyaClient.forget(now.ipAddress, now.deviceId)
+    end
+  end
   local old = args and args.old_st_store and args.old_st_store.preferences
   if old and not is_light_child(device) then
     if old.hideAddFan ~= device.preferences.hideAddFan then

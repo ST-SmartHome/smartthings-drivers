@@ -20,7 +20,7 @@
 ---                         a 32-byte HMAC-SHA256 here instead, see notes
 ---   4 bytes  suffix       0x0000AA55
 
-Lockbox = require("lockbox")
+local Lockbox = require("lockbox")
 Lockbox.ALLOW_INSECURE = true -- AES-ECB is what Tuya's actual wire protocol
 -- requires; this isn't a security choice being made here, it's matching an
 -- external protocol this driver has to interoperate with.
@@ -98,10 +98,13 @@ end
 
 --- AES-128-ECB decrypt with PKCS7 unpadding.
 local function aes_ecb_decrypt(key, data)
+  -- No padding added on finish(): lockbox's PKCS7 here would push a
+  -- block of filler through the decipher and append garbage after the
+  -- plaintext. The ciphertext is whole blocks; PKCS7 is removed below.
   local cipher = ECBMode.Decipher()
     .setKey(Array.fromString(key))
     .setBlockCipher(AES128)
-    .setPadding(PKCS7)
+    .setPadding(no_padding)
     .init()
 
   cipher.update(Stream.fromString(data))
@@ -146,6 +149,17 @@ function Tuya.encode(command, payload_table, local_key, sequence)
   return before_checksum .. u32(checksum) .. u32(SUFFIX)
 end
 
+--- What may follow the JSON in a decrypted reply: whitespace/NULs, or one
+--- run of a repeated low byte (padding PKCS7 removal didn't recognise).
+--- Wrong-key garbage after a leading '{}' is random bytes, never this.
+local function only_padding(rest)
+  if rest:match("^[%s%z]*$") then
+    return true
+  end
+  local b = rest:byte(1)
+  return b <= 32 and #rest <= 32 and rest == string.rep(string.char(b), #rest)
+end
+
 --- Parses a complete wire message. Returns {command, payload_table} or nil, error.
 --- Assumes exactly one message is in `data` (the caller is responsible for
 --- framing multiple messages read off the socket, using the length field).
@@ -188,6 +202,11 @@ function Tuya.decode(data, local_key)
   -- jasonacox/tinytuya's PROTOCOL.md. Strip it first if present.
   if encrypted:sub(1, 3) == "3.3" and #encrypted >= 15 then
     encrypted = encrypted:sub(16)
+  elseif encrypted:sub(5, 7) == "3.3" and #encrypted >= 19 then
+    -- Return code, THEN the clear source header (as tinytuya models it):
+    -- both are stripped, or the ciphertext is decrypted misaligned and a
+    -- correct key looks wrong.
+    encrypted = encrypted:sub(20)
   elseif #encrypted % 16 == 4 then
     -- Device→client responses can carry a clear, unencrypted 4-byte
     -- `retcode` field (0 = success) immediately before the ciphertext,
@@ -202,13 +221,24 @@ function Tuya.decode(data, local_key)
   if #encrypted == 0 then
     return {command = command, payload = {}}
   end
+  if #encrypted % 16 ~= 0 then
+    -- Not whole AES blocks: a framing problem, not a wrong key.
+    return nil, "malformed reply frame (" .. #encrypted .. " bytes of ciphertext)"
+  end
 
   local ok, decrypted = pcall(aes_ecb_decrypt, local_key, encrypted)
   if not ok then
     return nil, "decrypt failed: " .. tostring(decrypted)
   end
 
-  local ok2, parsed = pcall(json.decode, decrypted)
+  local ok2, parsed, pos = pcall(json.decode, decrypted)
+  -- A real reply is one JSON object and nothing else: wrong-key garbage can
+  -- start with something dkjson parses ('{}', '[1]', a number) and continue
+  -- with binary, which dkjson ignores.
+  if ok2 and type(parsed) == "table" and type(pos) == "number"
+      and not only_padding(decrypted:sub(pos)) then
+    parsed = nil
+  end
   if not ok2 or type(parsed) ~= "table" then
     -- Some responses (e.g. bare ACKs) aren't JSON objects — return the raw
     -- string. dkjson reads only the leading value, so wrong-key garbage that

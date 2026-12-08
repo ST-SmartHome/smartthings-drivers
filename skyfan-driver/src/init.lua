@@ -4,6 +4,8 @@ local log = require "log"
 
 local discovery = require "discovery"
 local TuyaClient = require "tuya_client"
+-- DPs listed in the status query of a "device22" Tuya module.
+TuyaClient.device22_dps = { "1", "2", "3", "8", "15", "16", "19", "22" }
 local socket = require "cosock.socket"
 
 local POLL_TIMER_FIELD = "poll_timer"
@@ -308,7 +310,10 @@ local function poll_once(driver, device)
     end
 
     local dps, query_err = TuyaClient.query_status(s.ip, s.local_key, s.device_id, 5)
-    if not dps and not is_key_error(query_err) then
+    -- A plain-text rejection is retried once too: only a repeated one
+    -- points at the settings (a single odd reply shouldn't take the fan
+    -- offline for 5 minutes).
+    if not dps and (not is_key_error(query_err) or tostring(query_err):find("fan rejected", 1, true)) then
       -- 2026-09-25: some fans reset the first connection after an idle
       -- gap but accept one made moments later (reproduced off-hub: RST,
       -- then OK 0.5s later), so retry once.
@@ -564,7 +569,9 @@ local function send_dp(driver, device, dps, refresh_after)
     local ok, err = pcall(function()
       local deadline = os.time() + WRITE_DEADLINE_SECONDS
       local wanted = json.encode(dps)
+      local tried = 0
       for attempt = 1, WRITE_MAX_ATTEMPTS do
+        tried = attempt
         local now = current_dps()
         if not now then
           log.info(string.format("Skyfan DC write %s superseded by a newer command (%s)", wanted, label))
@@ -605,7 +612,7 @@ local function send_dp(driver, device, dps, refresh_after)
           backoff(attempt)
         end
       end
-      log.error(string.format("Skyfan DC write %s gave up after %d attempts (%s)", wanted, WRITE_MAX_ATTEMPTS, label))
+      log.error(string.format("Skyfan DC write %s gave up after %d attempt(s) (%s)", wanted, tried, label))
     end)
     if not ok then
       log.error("Skyfan DC write crashed (" .. label .. "): " .. tostring(err))
@@ -633,6 +640,26 @@ local NO_LIGHT_NO_ADDFAN_PROFILE = "skyfan-dc-no-light-no-addfan.v2"
 local PROBED_NO_LIGHT_FIELD = "probed_no_light"
 -- Set when the user turns No Physical Light on (not a profile default).
 local USER_NO_LIGHT_FIELD = "user_no_light"
+-- Set once the fan has shown it has a light (DP 15 after a no-light verdict,
+-- or a light device existing) while the user hasn't turned No Physical
+-- Light on. On a no-light profile an unsaved noLight reads that profile's
+-- default (true), so without this a misread fan, or one whose light device
+-- was deleted by hand, could never get its light back.
+local LIGHT_CONFIRMED_FIELD = "light_confirmed"
+-- When the driver last switched the profile: a noLight change arriving
+-- shortly after it in its own infoChanged is the new profile's default,
+-- not the user's.
+local PROFILE_SWITCH_AT_FIELD = "profile_switch_at"
+
+--- noLight as the user meant it: a value they turned on (USER_NO_LIGHT),
+--- or a saved true on a fan not proven to have a light.
+local function no_light_wanted(device)
+  if device:get_field(USER_NO_LIGHT_FIELD) == true then
+    return true
+  end
+  local prefs = device.preferences or {}
+  return prefs.noLight == true and device:get_field(LIGHT_CONFIRMED_FIELD) ~= true
+end
 
 --- Which profile a device should be on right now, given its currently-saved
 --- noLight/hideAddFan preferences. Defaults to the original with-light,
@@ -651,7 +678,7 @@ local USER_NO_LIGHT_FIELD = "user_no_light"
 --- affects which profile ensure_correct_profile picks.
 local function profile_for(device, has_light_child)
   local prefs = device.preferences or {}
-  local no_light = prefs.noLight or has_light_child or device:get_field(PROBED_NO_LIGHT_FIELD) == true
+  local no_light = no_light_wanted(device) or has_light_child or device:get_field(PROBED_NO_LIGHT_FIELD) == true
   if no_light and prefs.hideAddFan then
     return NO_LIGHT_NO_ADDFAN_PROFILE
   elseif no_light then
@@ -747,6 +774,7 @@ local function ensure_correct_profile(driver, device)
     .. " expected " .. tostring(target_id) .. ")")
   device:try_update_metadata({ profile = target })
   device:set_field(ACTIVE_PROFILE_FIELD, target, { persist = true })
+  device:set_field(PROFILE_SWITCH_AT_FIELD, os.time())
 end
 
 -- 2026-10-09: light-device lifecycle.
@@ -755,37 +783,67 @@ end
 -- when off). The old probe ran at device creation, before the user had
 -- entered an IP, failed, and "failed open" into creating a light device for
 -- every new fan, including no-light ones.
--- Deletion: ONLY when the user turns on No Physical Light. Detection never
--- deletes, because a light device may be used in Alexa routines.
+-- Deletion: when the user turns on No Physical Light, and a leftover light
+-- device of a deleted fan (it can't be controlled). Detection never deletes
+-- a working light device, because it may be used in Alexa routines.
 local LIGHT_CHILD_REQUESTED_FIELD = "light_child_requested_at"
+local ORPHAN_DELETE_REQUESTED_FIELD = "orphan_delete_requested_at"
+local LIGHT_DELETE_REQUESTED_FIELD = "light_delete_requested_at"
+
+--- Removes a leftover light device of a deleted fan that holds this fan's
+--- light DNI. Rate-limited (the platform deletes asynchronously); a hub
+--- without the delete API gets one warning. Returns true if there is one.
+local function remove_orphan_light(driver, device)
+  local orphan = find_orphan_light(driver, device)
+  if not orphan then
+    return false
+  end
+  local last = device:get_field(ORPHAN_DELETE_REQUESTED_FIELD)
+  if last and os.time() - last < 300 then
+    return true
+  end
+  device:set_field(ORPHAN_DELETE_REQUESTED_FIELD, os.time())
+  if type(driver.try_delete_device) == "function" then
+    local ok, res, err = pcall(driver.try_delete_device, driver, orphan.id)
+    log.info("Skyfan DC removing a leftover light device of a deleted fan: " .. tostring(orphan.label)
+      .. ((not ok or err ~= nil) and (" failed: " .. tostring(err or res)) or " (requested)"))
+  else
+    log.warn("Skyfan DC: " .. tostring(orphan.label) .. " is a leftover light device of a deleted fan; delete it in the app")
+  end
+  return true
+end
 
 local function ensure_light_child(driver, device, dps)
   if is_light_child(device) then
     return
   end
-  if device.preferences and device.preferences.noLight then
-    return
-  end
-  if find_light_child(driver, device) then
+  -- A leftover light device of a deleted fan holds this DNI: remove it
+  -- first (creation would fail with "DNI already exists"); a later poll
+  -- creates a proper one. Runs whatever No Physical Light says.
+  if remove_orphan_light(driver, device) then
     return
   end
   -- A light seen after all (an earlier reply was partial, e.g. a status
   -- push): undo the "no light" verdict so the light device is created.
+  -- Runs before the No Physical Light check: that verdict put the fan on a
+  -- no-light profile, where an unsaved noLight reads true.
   if dps["15"] ~= nil and device:get_field(PROBED_NO_LIGHT_FIELD) == true then
     log.info("Skyfan DC " .. tostring(device.label) .. " reports a light after all (DP 15); creating its light device")
     device:set_field(PROBED_NO_LIGHT_FIELD, nil, { persist = true })
+    if device:get_field(USER_NO_LIGHT_FIELD) ~= true then
+      device:set_field(LIGHT_CONFIRMED_FIELD, true, { persist = true })
+    end
     ensure_correct_profile(driver, device)
   end
-  -- A leftover light device of a deleted fan holds this DNI: remove it
-  -- first (creation would fail with "DNI already exists"); the next poll
-  -- creates a proper one.
-  local orphan = dps["15"] ~= nil and find_orphan_light(driver, device) or nil
-  if orphan then
-    if type(driver.try_delete_device) == "function" then
-      local ok, res, err = pcall(driver.try_delete_device, driver, orphan.id)
-      log.info("Skyfan DC removing a leftover light device of a deleted fan: " .. tostring(orphan.label)
-        .. ((not ok or err ~= nil) and (" failed: " .. tostring(err or res)) or " (requested)"))
+  local child = find_light_child(driver, device)
+  if child then
+    -- The fan has a light: remembered, so a deleted light device comes back.
+    if device:get_field(USER_NO_LIGHT_FIELD) ~= true and device:get_field(LIGHT_CONFIRMED_FIELD) ~= true then
+      device:set_field(LIGHT_CONFIRMED_FIELD, true, { persist = true })
     end
+    return
+  end
+  if no_light_wanted(device) then
     return
   end
   if dps["15"] == nil then
@@ -802,6 +860,9 @@ local function ensure_light_child(driver, device, dps)
     return
   end
   device:set_field(LIGHT_CHILD_REQUESTED_FIELD, os.time())
+  -- A new light device: an earlier deletion's rate limit mustn't hold off
+  -- deleting this one if No Physical Light goes on again.
+  device:set_field(LIGHT_DELETE_REQUESTED_FIELD, nil)
   local label = (device.label or device.id) .. " Light"
   local ok, err = driver:try_create_device({
     type = "LAN",
@@ -821,12 +882,12 @@ local function ensure_light_child(driver, device, dps)
 end
 
 
---- Removes this fan's light device. Called only when the user turns No Physical Light on.
-local LIGHT_DELETE_REQUESTED_FIELD = "light_delete_requested_at"
+--- Removes this fan's light device (and a leftover one of a deleted fan
+--- with the same DNI). Called when the user turns No Physical Light on.
 local no_delete_api_logged = false
 
 local function delete_light_child(driver, device)
-  local child = find_light_child(driver, device)
+  local child = find_light_child(driver, device) or find_orphan_light(driver, device)
   if not child then
     return
   end
@@ -913,6 +974,16 @@ local function info_changed(driver, device, event, args)
   -- New settings get an immediate try, even during a wrong-key backoff.
   device:set_field(KEY_BACKOFF_UNTIL_FIELD, nil)
   device:set_field(FAILURES_FIELD, 0)
+  -- Saved connection settings: what was learned about the fan (protocol,
+  -- query variant) is learned again, e.g. after a module update to 3.5.
+  local prev = args and args.old_st_store and args.old_st_store.preferences
+  if prev and not is_light_child(device) then
+    local now = device.preferences or {}
+    if prev.ipAddress ~= now.ipAddress or prev.localKey ~= now.localKey or prev.deviceId ~= now.deviceId then
+      TuyaClient.forget(prev.ipAddress, prev.deviceId)
+      TuyaClient.forget(now.ipAddress, now.deviceId)
+    end
+  end
   -- EMERGENCY FIX, 2026-08-19: do NOT call ensure_correct_profile here.
   -- device:try_update_metadata appears to itself trigger a new infoChanged
   -- lifecycle event as a side effect of the profile actually changing —
@@ -945,13 +1016,18 @@ local function info_changed(driver, device, event, args)
     -- switch lands (e.g. after a light child is created). Only a change made
     -- while the profile stayed the same is the user's: delete only then.
     local old_profile = args.old_st_store.profile and args.old_st_store.profile.id
-    local profile_switched = old_profile ~= nil and old_profile ~= device.profile.id
+    -- The new profile's default can also arrive in a later infoChanged of
+    -- its own: a change within a minute of our own switch counts too.
+    local switched_at = device:get_field(PROFILE_SWITCH_AT_FIELD)
+    local profile_switched = (old_profile ~= nil and old_profile ~= device.profile.id)
+      or (switched_at ~= nil and os.time() - switched_at < 60)
     if device.preferences.noLight and not old.noLight then
       if profile_switched then
         log.info("Skyfan DC noLight on " .. tostring(device.label)
           .. " changed with a profile switch (a profile default, not the user): light kept")
       else
         device:set_field(USER_NO_LIGHT_FIELD, true, { persist = true })
+        device:set_field(LIGHT_CONFIRMED_FIELD, nil, { persist = true })
         delete_light_child(driver, device)
       end
     elseif old.noLight and not device.preferences.noLight then
@@ -969,7 +1045,7 @@ local function device_removed(driver, device)
   -- A removed fan takes its light device with it (a leftover light would
   -- also stop discovery from adding the fan back).
   if not is_light_child(device) then
-    local child = find_light_child(driver, device)
+    local child = find_light_child(driver, device) or find_orphan_light(driver, device)
     if child and type(driver.try_delete_device) == "function" then
       local ok, res, err = pcall(driver.try_delete_device, driver, child.id)
       log.info("Skyfan DC fan removed: deleting its light device " .. tostring(child.label)
@@ -1017,7 +1093,10 @@ local function set_fan_speed(driver, device, command)
     return
   end
   local speed = math.min(5, math.floor(command.args.speed))
-  send_dp(driver, device, {["3"] = speed}, true)
+  -- A speed also turns the fan on (and cancels a direction change still in
+  -- progress, whose stop would otherwise switch it back off).
+  cancel_direction_change(device)
+  send_dp(driver, device, {["1"] = true, ["3"] = speed}, true)
 end
 
 local function set_level(driver, device, command)
@@ -1028,7 +1107,8 @@ local function set_level(driver, device, command)
     return
   end
   local bright_value = math.max(1, math.min(5, math.floor((percent / 100) * 5 + 0.5)))
-  send_dp(driver, device, {["16"] = bright_value}, true)
+  -- A level also turns the light on, like other SmartThings lights.
+  send_dp(driver, device, {["15"] = true, ["16"] = bright_value}, true)
 end
 
 local function set_color_temp_preset(driver, device, command)
@@ -1066,6 +1146,20 @@ local MAX_STOP_ATTEMPTS = 3
 -- abandons itself instead of racing a newer one.
 local DIRECTION_CHANGE_TOKEN_FIELD = "direction_change_token"
 
+--- Why a direction step mustn't contact the fan now (the same checks as
+--- send_dp), or nil.
+local function direction_blocked(device, s)
+  local problem = settings_problem(s)
+  if problem then
+    return problem
+  end
+  local backoff_until = device:get_field(KEY_BACKOFF_UNTIL_FIELD)
+  if backoff_until and os.time() < backoff_until then
+    return "the Local Key or Device ID looks wrong; check Settings"
+  end
+  return nil
+end
+
 --- Re-queries status and, once DP1 (switch) confirms off, commits DP8
 --- (direction) and refreshes. Retries the stop commit up to
 --- MAX_STOP_ATTEMPTS times if the fan hasn't confirmed stopped yet.
@@ -1082,10 +1176,18 @@ local function verify_stopped_then_set_direction(driver, device, s, target_direc
       log.info("Skyfan DC direction-change sequence superseded by a newer request, abandoning this one")
       return
     end
+    local blocked = direction_blocked(device, s)
+    if blocked then
+      log.warn("Skyfan DC direction change stopped (" .. tostring(device.label) .. "): " .. blocked)
+      return
+    end
     local function is_current()
       return device:get_field(DIRECTION_CHANGE_TOKEN_FIELD) == token
     end
     local dps, query_err = query_with_retry(s, device.label, is_current)
+    if dps then
+      mark_online(device)
+    end
     -- Re-check right before committing too: the query above is a real
     -- network round-trip (a yield point), so a newer set_direction call
     -- could have landed while it was in flight.
@@ -1103,6 +1205,7 @@ local function verify_stopped_then_set_direction(driver, device, s, target_direc
       socket.sleep(VERIFY_DELAY_SECONDS)
       local after = query_with_retry(s, device.label, is_current)
       if after then
+        mark_online(device)
         apply_all_status(driver, device, after)
         if normalize_dp(after["8"]) == normalize_dp(target_direction) then
           log.info("Skyfan DC direction change to " .. tostring(target_direction) .. " verified (" .. tostring(device.label) .. ")")
@@ -1159,9 +1262,28 @@ local function set_direction(driver, device, command)
   -- next check and abandons itself instead of racing this one.
   local token = (device:get_field(DIRECTION_CHANGE_TOKEN_FIELD) or 0) + 1
   device:set_field(DIRECTION_CHANGE_TOKEN_FIELD, token)
-  local stopped, err = set_dps_with_retry(s, {["1"] = false}, device.label, function()
+  local blocked = direction_blocked(device, s)
+  if blocked then
+    log.warn("Skyfan DC direction change not sent (" .. tostring(device.label) .. "): " .. blocked)
+    return
+  end
+  local function is_current()
     return device:get_field(DIRECTION_CHANGE_TOKEN_FIELD) == token
-  end)
+  end
+  -- Already turning that way (e.g. a scene that sets the direction it
+  -- has): nothing to do, and the fan must not be stopped for it.
+  local now, now_err = query_with_retry(s, device.label, is_current)
+  if not now then
+    log.error("Skyfan DC direction change not started, status unreadable (" .. tostring(device.label) .. "): " .. tostring(now_err))
+    return
+  end
+  mark_online(device)
+  if normalize_dp(now["8"]) == normalize_dp(command.args.direction) then
+    apply_all_status(driver, device, now)
+    log.info("Skyfan DC already turning " .. tostring(command.args.direction) .. " (" .. tostring(device.label) .. "): fan not stopped")
+    return
+  end
+  local stopped, err = set_dps_with_retry(s, {["1"] = false}, device.label, is_current)
   if not stopped then
     log.error("Skyfan DC direction-change stop commit failed (" .. tostring(device.label) .. "): " .. tostring(err))
     return

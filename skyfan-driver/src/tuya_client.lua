@@ -8,6 +8,7 @@ local socket = require "cosock.socket"
 local log = require "log"
 local Tuya = require "tuya_protocol"
 local Tuya35 = require "tuya35"
+local json_null = (require "dkjson").null
 
 local TUYA_PORT = 6668
 
@@ -76,6 +77,8 @@ end
 --- Protocol 3.5: opens a connection, negotiates a session key, sends one
 --- command and returns the parsed reply to it. Returns reply, or nil, error,
 --- handshake_ok.
+local send35_session
+
 local function send35(ip, local_key, command, plaintext, timeout_sec)
   local sock, err = socket.tcp()
   if not sock then
@@ -88,18 +91,28 @@ local function send35(ip, local_key, command, plaintext, timeout_sec)
     return nil, "connect failed: " .. tostring(connect_err)
   end
 
+  -- Whatever happens in the session (even an unexpected error, e.g. a key
+  -- the cipher rejects), the connection is closed: these modules accept
+  -- one local connection at a time.
+  local ok2, reply, reply_err, handshake = pcall(send35_session, sock, ip, local_key, command, plaintext)
+  sock:close()
+  if not ok2 then
+    return nil, "3.5 session failed: " .. tostring(reply)
+  end
+  return reply, reply_err, handshake
+end
+
+send35_session = function(sock, ip, local_key, command, plaintext)
   local function send(bytes) return sock:send(bytes) end
   local function read() return read_frame35(sock) end
 
   local session_key, neg_err, handshake_ok = Tuya35.negotiate(send, read, local_key, next_sequence)
   if not session_key then
-    sock:close()
     return nil, neg_err, handshake_ok
   end
 
   local sent, send_err = sock:send(Tuya35.encode(command, next_sequence(), plaintext, session_key))
   if not sent then
-    sock:close()
     return nil, "send failed: " .. tostring(send_err), true
   end
 
@@ -108,7 +121,6 @@ local function send35(ip, local_key, command, plaintext, timeout_sec)
   for _ = 1, 4 do
     local frame, read_err = read_frame35(sock)
     if not frame then
-      sock:close()
       return nil, read_err, true
     end
     local reply_command, reply = Tuya35.decode(frame, session_key)
@@ -118,11 +130,9 @@ local function send35(ip, local_key, command, plaintext, timeout_sec)
       -- reported as "decrypt failed" (which would mean a wrong key).
       log.debug("Skyfan DC at " .. ip .. ": skipping an unreadable 3.5 frame (" .. tostring(reply) .. ")")
     elseif reply_command == command then
-      sock:close()
       return Tuya35.parse_payload(reply), nil, true
     end
   end
-  sock:close()
   return nil, "no reply to command " .. command, true
 end
 
@@ -179,10 +189,28 @@ function TuyaClient.send(ip, local_key, command, payload_table, timeout_sec)
   return decoded
 end
 
+-- Fans whose module is a Tuya "device22" (answers a normal status query with
+-- "json obj data unvalid" and must be queried with CONTROL_NEW listing the
+-- DPs as null, as tinytuya does), keyed like protocol_for. The DPs to list
+-- are set by the driver (TuyaClient.device22_dps).
+local device22_for = {}
+TuyaClient.device22_dps = { "1" }
+
 --- Queries current status of all DPs over protocol 3.3.
-local function query_status33(ip, local_key, device_id, timeout_sec)
+local query_status33
+query_status33 = function(ip, local_key, device_id, timeout_sec)
+  local id = ip .. "|" .. device_id
   local payload = {gwId = device_id, devId = device_id, uid = device_id, t = tostring(os.time())}
-  local response, err = TuyaClient.send(ip, local_key, Tuya.COMMAND.DP_QUERY, payload, timeout_sec)
+  local command = Tuya.COMMAND.DP_QUERY
+  if device22_for[id] then
+    local dps = {}
+    for _, dp in ipairs(TuyaClient.device22_dps) do
+      dps[dp] = json_null
+    end
+    payload = {devId = device_id, uid = device_id, t = tostring(os.time()), dps = dps}
+    command = Tuya.COMMAND.CONTROL_NEW
+  end
+  local response, err = TuyaClient.send(ip, local_key, command, payload, timeout_sec)
   if not response then
     return nil, err
   end
@@ -198,6 +226,20 @@ local function query_status33(ip, local_key, device_id, timeout_sec)
       return nil, "decrypt failed: garbled reply (wrong local key?)"
     end
     local lower = text:lower()
+    if lower:find("unvalid", 1, true) and not device22_for[id] then
+      -- A device22 module refuses the normal query this way: try its
+      -- variant once before calling the Device ID wrong.
+      device22_for[id] = true
+      log.info("Fan at " .. ip .. " refused the status query (" .. text:sub(1, 40) .. "); trying the device22 query")
+      local dps, err22 = query_status33(ip, local_key, device_id, timeout_sec)
+      if dps then
+        log.info("Fan at " .. ip .. " answers the device22 query; using it from now on")
+        return dps
+      end
+      device22_for[id] = nil
+      log.debug("device22 query at " .. ip .. " failed too: " .. tostring(err22))
+      return nil, "fan rejected the request (wrong Device ID?): " .. text:sub(1, 60)
+    end
     if lower:find("unvalid", 1, true) or lower:find("invalid", 1, true) or lower:find("error", 1, true) then
       return nil, "fan rejected the request (wrong Device ID?): " .. text:sub(1, 60)
     end
@@ -261,7 +303,8 @@ function TuyaClient.query_status(ip, local_key, device_id, timeout_sec)
   -- A 3.5 fan ignores 3.3 frames, so the read times out. Resets and refused
   -- connections are the known 3.3 "first connection after idle" problem,
   -- not a protocol mismatch, so they never trigger a 3.5 attempt.
-  if protocol_for[id] == nil and tostring(err):find("timeout") then
+  if protocol_for[id] == nil and tostring(err):find("timeout")
+      and not tostring(err):find("connect failed", 1, true) then
     local dps35, err35, handshake_ok = query_status35(ip, local_key, timeout_sec)
     if handshake_ok then
       protocol_for[id] = "3.5"
@@ -289,8 +332,14 @@ function TuyaClient.set_dps(ip, local_key, device_id, dps, timeout_sec)
   if protocol_for[id] == nil then
     -- Protocol not learned yet (a command arrived before the first poll
     -- after a restart): a status query learns it, so a 3.5 fan isn't sent
-    -- 3.3 writes it will never answer.
-    TuyaClient.query_status(ip, local_key, device_id, timeout_sec)
+    -- 3.3 writes it will never answer. If that query timed out (the fan
+    -- may speak 3.5 or be unreachable), the write would time out too:
+    -- return the error. A reset or refusal still gets the 3.3 write, the
+    -- known first-connection-after-idle problem of 3.3 fans.
+    local _, learn_err = TuyaClient.query_status(ip, local_key, device_id, timeout_sec)
+    if protocol_for[id] == nil and tostring(learn_err):find("timeout") then
+      return nil, learn_err
+    end
   end
   if protocol_for[id] == "3.5" then
     local reply, err = send35(ip, local_key, Tuya35.COMMAND.CONTROL_NEW,
@@ -301,6 +350,16 @@ function TuyaClient.set_dps(ip, local_key, device_id, dps, timeout_sec)
     return true
   end
   return set_dps33(ip, local_key, device_id, dps, timeout_sec)
+end
+
+--- Forgets what was learned about a fan (protocol, query variant), e.g.
+--- after its settings are saved, so a module updated to another protocol
+--- is detected again without a driver restart.
+function TuyaClient.forget(ip, device_id)
+  if ip and device_id then
+    protocol_for[ip .. "|" .. device_id] = nil
+    device22_for[ip .. "|" .. device_id] = nil
+  end
 end
 
 --- Test hook.
