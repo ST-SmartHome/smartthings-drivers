@@ -226,6 +226,18 @@ local function record_failure(device, err, driver)
   end
   local failures = (device:get_field(FAILURES_FIELD) or 0) + 1
   device:set_field(FAILURES_FIELD, failures)
+  -- Every OFFLINE_AFTER_FAILURES failures in a row, forget the learned
+  -- protocol so the next poll learns it again: a firmware update can move
+  -- a module to another protocol (e.g. 3.3 -> 3.5).
+  if failures % OFFLINE_AFTER_FAILURES == 0 then
+    local s = get_settings(device)
+    local learned = TuyaClient.protocol and TuyaClient.protocol(s.ip, s.device_id)
+    if learned then
+      log.info("Hunter Pacific " .. tostring(device.label) .. ": " .. failures
+        .. " failed polls, learning its protocol again (" .. learned .. " before)")
+      TuyaClient.forget(s.ip, s.device_id)
+    end
+  end
   if failures >= OFFLINE_AFTER_FAILURES then
     mark_offline(device, failures .. " polls in a row failed: " .. tostring(err) .. ". Check the IP address and that the fan has power", driver)
   end

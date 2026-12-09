@@ -362,6 +362,11 @@ function TuyaClient.forget(ip, device_id)
   end
 end
 
+--- The protocol learned for a fan ("3.3", "3.5") or nil.
+function TuyaClient.protocol(ip, device_id)
+  return ip and device_id and protocol_for[ip .. "|" .. device_id] or nil
+end
+
 --- Test hook.
 TuyaClient._protocol_for = protocol_for
 
