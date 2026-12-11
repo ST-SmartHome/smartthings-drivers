@@ -1,0 +1,7 @@
+name: tuya-wifi-powerstrip-lan
+packageKey: tuya-powerstrip-lan
+author: BenM
+description: Tuya Wi-Fi power strips (outlets + USB), local control over the Tuya LAN protocol (3.1, 3.3, 3.5)
+permissions:
+  lan: {}
+  discovery: {}

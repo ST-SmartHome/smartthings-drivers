@@ -1,0 +1,122 @@
+name: tuya-powerstrip-noadd.v3
+components:
+- id: main
+  capabilities:
+  - id: switch
+    version: 1
+  - id: refresh
+    version: 1
+  categories:
+  - name: SmartPlug
+  label: All
+- id: outlet1
+  label: Outlet 1
+  capabilities:
+  - id: switch
+    version: 1
+  categories:
+  - name: SmartPlug
+- id: outlet2
+  label: Outlet 2
+  capabilities:
+  - id: switch
+    version: 1
+  categories:
+  - name: SmartPlug
+- id: outlet3
+  label: Outlet 3
+  capabilities:
+  - id: switch
+    version: 1
+  categories:
+  - name: SmartPlug
+- id: outlet4
+  label: Outlet 4
+  capabilities:
+  - id: switch
+    version: 1
+  categories:
+  - name: SmartPlug
+- id: usb
+  label: USB
+  capabilities:
+  - id: switch
+    version: 1
+  categories:
+  - name: SmartPlug
+preferences:
+- title: IP Address
+  name: ipAddress
+  description: Local LAN IP of the strip's WiFi module, e.g. 192.168.1.100
+  required: true
+  preferenceType: string
+  definition:
+    stringType: text
+    minLength: 7
+    maxLength: 15
+    default: 192.168.1.100
+- title: Local Key
+  name: localKey
+  description: 16-character local key from the Tuya IoT Platform (or tinytuya wizard).
+    Must be changed from this placeholder
+  required: true
+  preferenceType: string
+  definition:
+    stringType: text
+    minLength: 16
+    maxLength: 16
+    default: '0000000000000000'
+- title: Device ID
+  name: deviceId
+  description: Tuya device ID. Must be changed from this placeholder
+  required: true
+  preferenceType: string
+  definition:
+    stringType: text
+    minLength: 20
+    maxLength: 25
+    default: '00000000000000000000'
+- title: Number of Outlets
+  name: outlets
+  description: Switched outlets, data points 1 to this number
+  required: true
+  preferenceType: integer
+  definition:
+    minimum: 1
+    maximum: 8
+    default: 4
+- title: USB Data Point
+  name: usbDp
+  description: Data point of the USB ports (often 5 or 7); 0 if the strip has no switchable
+    USB
+  required: true
+  preferenceType: integer
+  definition:
+    minimum: 0
+    maximum: 20
+    default: 5
+- title: Poll Interval (seconds)
+  name: pollInterval
+  description: How often to read the strip's status over the local connection
+  required: true
+  preferenceType: integer
+  definition:
+    minimum: 10
+    maximum: 3600
+    default: 30
+- title: Separate Outlet Devices
+  name: childDevices
+  description: One device per outlet and the USB ports, for Alexa and routines. Turn
+    off to keep everything on this device's screen only
+  required: false
+  preferenceType: boolean
+  definition:
+    default: true
+- title: Hide 'Add Another Device' Button
+  name: hideAddDevice
+  description: Turn on to remove the 'Add another device' button from this device's
+    screen
+  required: false
+  preferenceType: boolean
+  definition:
+    default: false
