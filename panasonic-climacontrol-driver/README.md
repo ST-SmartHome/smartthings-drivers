@@ -11,7 +11,7 @@ Tested on modules with firmware 3.6.2 on cooling-only Panasonic split systems. T
 One device per module (one per indoor unit):
 
 - **Switch:** power on/off.
-- **Air Conditioner Mode:** Auto, Cool, Dry, Fan Only, Heat (Heat left out with *Cooling only*, or once the unit has rejected it). Choosing a mode while the unit is off also switches it on (setting *Mode change turns the unit on*).
+- **Mode:** Off, Auto, Cool, Dry, Fan Only, Heat (Heat left out with *Cooling only*, or once the unit has rejected it). Off switches the unit off, and the mode shows Off while the unit is off. Choosing a mode while the unit is off also switches it on (setting *Mode change turns the unit on*). This is the standard thermostat mode rather than the air conditioner mode, because Amazon Alexa ignores any SmartThings device with the air conditioner mode: with it, each unit shows in Alexa as a thermostat with power, mode and set temperature.
 - **Fan Speed:** Auto, Quiet, Low, Medium, High, Turbo (the module's auto, silent, low, med, high, superhigh).
 - **Set Temperature:** in 0.5 °C steps, within the range the module reports; 16–30 °C until it does.
 - **Temperature:** the room temperature the module reports.

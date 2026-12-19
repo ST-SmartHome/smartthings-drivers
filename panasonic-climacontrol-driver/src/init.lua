@@ -243,6 +243,32 @@ local function emit(device, component_id, key, event)
   end
 end
 
+-- The mode is a thermostatMode, not airConditionerMode: Alexa ignores any
+-- device with airConditionerMode. The driver keeps its own mode names
+-- internally; these map them to thermostatMode values. "off" stands for
+-- power off, so Alexa's dial and the power switch never disagree.
+local THERMOSTAT_FROM_MODE = { auto = "auto", cool = "cool", dry = "dryair", fanOnly = "fanonly", heat = "heat" }
+local MODE_FROM_THERMOSTAT = { auto = "auto", cool = "cool", dryair = "dry", fanonly = "fanOnly", heat = "heat" }
+local SHOWN_FIELD = "shown_power_mode"
+
+--- Show power and/or mode (either may be nil = unchanged): the switch, and
+--- the thermostat mode ("off" while the unit is off).
+local function show_power_mode(device, power, mode)
+  local shown = device:get_field(SHOWN_FIELD) or {}
+  if power then
+    shown.power = power
+    emit(device, "main", "switch", capabilities.switch.switch(power))
+  end
+  if mode then
+    shown.mode = mode
+  end
+  device:set_field(SHOWN_FIELD, shown)
+  local value = shown.power == "off" and "off" or THERMOSTAT_FROM_MODE[shown.mode]
+  if value then
+    emit(device, "main", "tmode", capabilities.thermostatMode.thermostatMode(value))
+  end
+end
+
 -- Extras that can be hidden, in profile-name order, with their name letters
 -- (tools/make_profiles.py generates a profile for every combination).
 local EXTRAS = { "eco", "econavi", "nanoex", "milddry", "widevane" }
@@ -629,11 +655,8 @@ local function apply_status(device, parsed)
       emit_setpoint_range(device)
     end
   end
-  if parsed.power then
-    emit(device, "main", "switch", capabilities.switch.switch(parsed.power))
-  end
-  if parsed.mode then
-    emit(device, "main", "mode", capabilities.airConditionerMode.airConditionerMode(parsed.mode))
+  if parsed.power or parsed.mode then
+    show_power_mode(device, parsed.power, parsed.mode)
   end
   if parsed.fan then
     emit(device, "main", "fan", capabilities.airConditionerFanMode.fanMode(parsed.fan))
@@ -864,7 +887,11 @@ local function set_switch(driver, device, command, state)
     check = { key, state, state == "on" and last.power == "on" and (last.features or {})[key] or nil }
   end
   if send(driver, device, { { key, state } }, check) then
-    emit(device, component, "switch", capabilities.switch.switch(state))
+    if key == "power" then
+      show_power_mode(device, state, nil)
+    else
+      emit(device, component, "switch", capabilities.switch.switch(state))
+    end
   end
 end
 
@@ -899,7 +926,18 @@ local function set_widevane(driver, device, command)
 end
 
 local function set_mode(driver, device, command)
-  local mode = command.args.mode
+  local requested = command.args.mode
+  if requested == "off" then
+    if send(driver, device, { { "power", "off" } }) then
+      show_power_mode(device, "off", nil)
+    end
+    return
+  end
+  local mode = MODE_FROM_THERMOSTAT[requested]
+  if not mode then
+    log.warn(device.label .. ": unsupported mode " .. tostring(requested))
+    return
+  end
   if mode == "heat" and get_settings(device).cooling_only then
     log.warn(device.label .. ": Heat ignored, the unit is set as cooling only")
     return
@@ -924,10 +962,7 @@ local function set_mode(driver, device, command)
   local check = mode == "heat" and (last.power == "on" or turn_on)
       and { "heat", "heat", last.mode or "off" } or nil
   if send(driver, device, commands, check) then
-    emit(device, "main", "mode", capabilities.airConditionerMode.airConditionerMode(Status.mode_from_device(value)))
-    if turn_on then
-      emit(device, "main", "switch", capabilities.switch.switch("on"))
-    end
+    show_power_mode(device, turn_on and "on" or nil, Status.mode_from_device(value))
   end
 end
 
@@ -990,21 +1025,20 @@ end
 
 -- ===== Lifecycle =====
 
+--- thermostatMode values the unit offers: "off" (power) plus its modes.
 local function supported_modes(device)
-  if not get_settings(device).cooling_only and not rejected(device, "heat") then
-    return Status.SUPPORTED_MODES
-  end
-  local modes = {}
+  local no_heat = get_settings(device).cooling_only or rejected(device, "heat")
+  local modes = { "off" }
   for _, m in ipairs(Status.SUPPORTED_MODES) do
-    if m ~= "heat" then
-      table.insert(modes, m)
+    if m ~= "heat" or not no_heat then
+      table.insert(modes, THERMOSTAT_FROM_MODE[m])
     end
   end
   return modes
 end
 
 emit_supported = function(device)
-  device:emit_event(capabilities.airConditionerMode.supportedAcModes(supported_modes(device)))
+  device:emit_event(capabilities.thermostatMode.supportedThermostatModes(supported_modes(device)))
   device:emit_event(capabilities.airConditionerFanMode.supportedAcFanModes(Status.SUPPORTED_FAN_MODES))
   emit_setpoint_range(device)
 end
@@ -1023,6 +1057,12 @@ local function device_init(driver, device)
     return
   end
   adopt_found_password(driver, device)
+  local p = device.preferences or {}
+  log.info(string.format("%s: settings ip=%s password=%s coolingOnly=%s unitFeatures=%s pollInterval=%s "
+      .. "roomGuard=%s low=%s high=%s modeTurnsOn=%s", tostring(device.label), tostring(p.ipAddress),
+    (type(p.modulePassword) == "string" and p.modulePassword ~= "") and "set" or "empty", tostring(p.coolingOnly),
+    tostring(p.unitFeatures), tostring(p.pollInterval), tostring(p.roomGuard), tostring(p.roomGuardLow),
+    tostring(p.roomGuardHigh), tostring(p.modeTurnsOn)))
   -- A device created with an older profile gets the current one.
   if not device:supports_capability_by_id(RESTART_CAP.ID) then
     log.info(tostring(device.label) .. ": switching to profile " .. PROFILE)
@@ -1189,8 +1229,8 @@ local climacontrol_driver = Driver("panasonic-climacontrol-lan", {
       [capabilities.switch.commands.on.NAME] = switch_on,
       [capabilities.switch.commands.off.NAME] = switch_off,
     },
-    [capabilities.airConditionerMode.ID] = {
-      [capabilities.airConditionerMode.commands.setAirConditionerMode.NAME] = set_mode,
+    [capabilities.thermostatMode.ID] = {
+      [capabilities.thermostatMode.commands.setThermostatMode.NAME] = set_mode,
     },
     [capabilities.airConditionerFanMode.ID] = {
       [capabilities.airConditionerFanMode.commands.setFanMode.NAME] = set_fan_mode,

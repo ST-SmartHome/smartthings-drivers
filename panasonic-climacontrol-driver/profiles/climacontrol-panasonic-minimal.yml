@@ -5,7 +5,7 @@ components:
     capabilities:
       - id: switch
         version: 1
-      - id: airConditionerMode
+      - id: thermostatMode
         version: 1
       - id: airConditionerFanMode
         version: 1
