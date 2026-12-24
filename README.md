@@ -51,5 +51,5 @@ Using these drivers or the Smartthings SmartHome channel is subject to the
 
 ## Supporting the drivers
 
-The drivers are free. If they're useful to you, you can support their development through
+If these drivers are useful to you, please support their development through
 [GitHub Sponsors](https://github.com/sponsors/benmanfield).
