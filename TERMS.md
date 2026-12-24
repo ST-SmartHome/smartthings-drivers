@@ -9,7 +9,7 @@ installing one of these drivers, you agree to these terms.
 
 ## The drivers
 
-- The drivers are a free hobby project, provided **as is**, with no warranty of any kind. Each
+- The drivers are a hobby project, provided **as is**, with no warranty of any kind. Each
   repository's `LICENSE` file covers the code itself; these terms cover using the drivers and the channel.
 - They control real equipment, such as power points, pool pumps, irrigation, air conditioners and fans. A driver
   can fail, misread a device, or behave differently after an update. Don't rely on them where a failure could
