@@ -48,3 +48,8 @@ which keeps them in sync with upstream and lets fixes go back upstream.
 
 Using these drivers or the Smartthings SmartHome channel is subject to the
 [ST-SmartHome terms of use](TERMS.md), which cover every ST-SmartHome driver and repository.
+
+## Supporting the drivers
+
+The drivers are free. If they're useful to you, you can support their development through
+[GitHub Sponsors](https://github.com/sponsors/benmanfield).
