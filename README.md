@@ -43,3 +43,8 @@ Each has its own `README.md` (technical details, setup).
 ZCL Switch ST-SmartHome lives in a separate repository because it's a fork of
 [wonjj6768's Zigbee Edge drivers](https://github.com/wonjj6768/smartthings-zigbee-edge-drivers),
 which keeps them in sync with upstream and lets fixes go back upstream.
+
+## Terms of use
+
+Using these drivers or the Smartthings SmartHome channel is subject to the
+[ST-SmartHome terms of use](TERMS.md), which cover every ST-SmartHome driver and repository.
