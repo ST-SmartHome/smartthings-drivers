@@ -18,6 +18,8 @@ local OUTLET_PROFILE = "tuya-powerstrip-outlet.v1"
 -- v2: the strip's own screen also has one switch section per outlet and
 -- the USB ports (the separate outlet devices stay, for Alexa and routines).
 -- v3: adds the "Separate Outlet Devices" setting.
+-- These two show 4 outlets and USB (the default settings); every other
+-- combination has its own layout, see strip_profile().
 local STRIP_PROFILE = "tuya-powerstrip.v3"
 local STRIP_NOADD_PROFILE = "tuya-powerstrip-noadd.v3"
 -- Outlet/USB devices the user deleted (persisted on the strip): never
@@ -133,7 +135,7 @@ local function settings_problem(s)
   return nil
 end
 
---- The strip-screen section for a DP: "outlet1".."outlet4" or "usb".
+--- The strip-screen section for a DP: "outlet1".."outlet8" or "usb".
 local function component_for(s, dp)
   if dp == s.usb_dp then
     return "usb"
@@ -297,18 +299,45 @@ local function ensure_children(driver, strip, dps)
   end
 end
 
-local function ensure_profile(strip)
-  local target = (strip.preferences and strip.preferences.hideAddDevice) and STRIP_NOADD_PROFILE or STRIP_PROFILE
-  local comps = strip.profile and strip.profile.components or {}
-  local has_manage = comps.management ~= nil
-  -- v3 = the outlet sections AND the childDevices setting (v2 lacks it).
-  local matches = comps.outlet1 ~= nil and strip.preferences ~= nil and strip.preferences.childDevices ~= nil
-    and (target == STRIP_PROFILE) == has_manage
-  if not matches and strip:get_field(APPLIED_PROFILE_FIELD) ~= target then
-    log.info("Tuya strip " .. tostring(strip.label) .. ": switching to profile " .. target)
-    strip:try_update_metadata({ profile = target })
-    strip:set_field(APPLIED_PROFILE_FIELD, target)
+--- The layout with exactly the configured outlets (and USB, if any).
+local function strip_profile(outlets, usb, add_button)
+  if outlets == 4 and usb then
+    return add_button and STRIP_PROFILE or STRIP_NOADD_PROFILE
   end
+  return "tuya-powerstrip-" .. outlets .. (usb and "-usb" or "") .. (add_button and "" or "-noadd") .. ".v1"
+end
+
+local function ensure_profile(strip)
+  local s = settings(strip)
+  if s.usb_overlap then
+    return -- a settings problem (often half-way through editing them)
+  end
+  local usb = s.usb_dp ~= nil
+  local outlets = #s.dps - (usb and 1 or 0)
+  local add_button = not (strip.preferences and strip.preferences.hideAddDevice)
+  local target = strip_profile(outlets, usb, add_button)
+  local applied = strip:get_field(APPLIED_PROFILE_FIELD)
+  if applied == target then
+    return
+  end
+  -- Nothing requested since the driver started: the device's own layout
+  -- tells. Later it can still be the old one while a switch is under way.
+  if applied == nil then
+    local comps = strip.profile and strip.profile.components or {}
+    -- v2 has the sections but lacks the childDevices setting.
+    local matches = strip.preferences ~= nil and strip.preferences.childDevices ~= nil
+      and (comps.usb ~= nil) == usb and (comps.management ~= nil) == add_button
+    for i = 1, 8 do
+      matches = matches and (comps["outlet" .. i] ~= nil) == (i <= outlets)
+    end
+    if matches then
+      strip:set_field(APPLIED_PROFILE_FIELD, target)
+      return
+    end
+  end
+  log.info("Tuya strip " .. tostring(strip.label) .. ": switching to profile " .. target)
+  strip:try_update_metadata({ profile = target })
+  strip:set_field(APPLIED_PROFILE_FIELD, target)
 end
 
 -- ===== Polling =====
@@ -524,8 +553,13 @@ local function info_changed(driver, device, event, args)
   end
   local old = args and args.old_st_store and args.old_st_store.preferences or {}
   local new = device.preferences or {}
-  if old.hideAddDevice ~= new.hideAddDevice then
+  if old.hideAddDevice ~= new.hideAddDevice or old.outlets ~= new.outlets or old.usbDp ~= new.usbDp then
     ensure_profile(device)
+  end
+  -- A new layout starts with empty rows: fill them now.
+  local old_profile = args and args.old_st_store and args.old_st_store.profile
+  if old_profile and device.profile and old_profile.id ~= device.profile.id then
+    device.thread:queue_event(function() poll_once(driver, device) end)
   end
   if old.childDevices ~= new.childDevices and new.childDevices ~= nil then
     if new.childDevices == false then

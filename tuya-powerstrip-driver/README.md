@@ -6,7 +6,7 @@ Not for Zigbee Tuya strips (e.g. `TS011F`): those pair to the hub directly and u
 
 ## Features
 
-- One device per strip with an **All** switch plus a switch for each outlet and the USB ports on its own screen.
+- One device per strip with an **All** switch plus a switch for each outlet and the USB ports on its own screen. The screen shows only the outlets you've set (1 to 8), and USB if it has a data point.
 - **Separate Outlet Devices** (on by default): each outlet and the USB ports also get their own SmartThings device, so Alexa, Google and routines can switch them one by one. A device you delete stays deleted; turning the setting off and on brings them all back.
 - Multiple strips, via an "Add another device" button.
 - Commands are retried and verified by reading the state back; the latest command for an outlet wins.
@@ -19,7 +19,7 @@ Not for Zigbee Tuya strips (e.g. `TS011F`): those pair to the hub directly and u
    - Use the strip's LAN IP from your router, not the `ip` field from Tuya's cloud API (that's your WAN address). A DHCP reservation keeps it from changing.
    - Error 28841002 means your Tuya IoT Core trial has expired. Extend it at iot.tuya.com (Cloud → Cloud Services → IoT Core).
 2. First strip: **Add Device → Scan Nearby**, then open the new device's settings and enter the IP, local key and device ID. Paste the key rather than typing it: phone keyboards can swap in curly quotes or dashes.
-3. Set **Number of Outlets** (default 4) and **USB Data Point** (default 5; 0 if the strip has no USB). The outlet and USB devices are created after the first good poll.
+3. Set **Number of Outlets** (default 4) and **USB Data Point** (default 5; 0 hides USB, for a strip that has none). The outlet and USB devices are created after the first good poll.
 4. More strips: press **Add another device** on any strip, then fill in the new device's settings.
 5. Optionally, turn on **Hide 'Add Another Device' Button** once all strips are added.
 
