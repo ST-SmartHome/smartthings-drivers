@@ -127,6 +127,7 @@ local function xor16(a, b)
   local b1, b2 = string.unpack(">i8i8", b)
   return string.pack(">i8i8", a1 ~ b1, a2 ~ b2)
 end
+Tuya35.xor16 = xor16
 
 --- Builds one frame. `plaintext` is raw bytes.
 function Tuya35.encode(command, sequence, plaintext, key)

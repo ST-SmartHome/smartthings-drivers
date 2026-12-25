@@ -1,6 +1,6 @@
 # tuya-wifi-powerstrip-lan
 
-SmartThings Edge driver for Tuya **Wi-Fi** power strips (Smart Life / Tuya Smart): switched outlets plus a USB group, controlled over Tuya's local LAN protocol (TCP 6668); no cloud. Tested on a 4-outlet + USB strip (Tuya protocol 3.1).
+SmartThings Edge driver for Tuya **Wi-Fi** power strips (power boards) and other multi-outlet devices such as smart plugs and in-wall outlets (Smart Life / Tuya Smart): switched outlets plus a USB group, controlled over Tuya's local LAN protocol (TCP 6668); no cloud. Tested on a 4-outlet + USB strip (Tuya protocol 3.1).
 
 Not for Zigbee Tuya strips (e.g. `TS011F`): those pair to the hub directly and use Zigbee drivers.
 
@@ -11,7 +11,7 @@ Not for Zigbee Tuya strips (e.g. `TS011F`): those pair to the hub directly and u
 - Multiple strips, via an "Add another device" button.
 - Commands are retried and verified by reading the state back; the latest command for an outlet wins.
 - Shows **offline** if the local key or device ID is wrong, or after 3 failed polls in a row.
-- Tuya protocol 3.1, 3.3 and 3.5, detected per strip and re-detected automatically if a firmware update changes it.
+- Tuya protocol 3.1, 3.3, 3.4 and 3.5, detected per strip and re-detected automatically if a firmware update changes it.
 
 ## Setup
 
@@ -44,13 +44,14 @@ Strips with a different number of outlets work by changing **Number of Outlets**
 
 ## Limitations
 
-- Protocol 3.4 isn't supported.
+- Protocol 3.4 has only been tested against a simulated device so far.
 - No power monitoring (only switches).
 - A strip accepts one local connection at a time. Other local clients (e.g. Home Assistant) can collide with the driver.
 
 ## Source
 
 - `src/tuya_protocol.lua`: framing and AES encryption (protocols 3.1 and 3.3).
+- `src/tuya34.lua`: protocol 3.4 session handshake and framing.
 - `src/tuya35.lua`, `src/gcm.lua`: protocol 3.5 session handshake and AES-GCM.
 - `src/tuya_client.lua`: one TCP connection per request; learns the protocol per strip.
 - `src/init.lua`: device handlers, polling, connection health, outlet/USB devices.

@@ -112,6 +112,10 @@ local function aes_ecb_decrypt(key, data)
   return pkcs7_unpad(Array.toString(cipher.asBytes()))
 end
 
+-- For protocol 3.4 (tuya34.lua).
+Tuya.aes_ecb_encrypt = aes_ecb_encrypt
+Tuya.aes_ecb_decrypt = aes_ecb_decrypt
+
 --- Builds a complete wire message for the given command and Lua table payload.
 --- `local_key` must be exactly 16 raw bytes (Tuya local keys are always 16
 --- ASCII characters, used directly as the AES-128 key — no hashing needed

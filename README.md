@@ -11,7 +11,7 @@ cloud dependency once set up.
   protocol.
 - **[tuya-powerstrip-driver](tuya-powerstrip-driver/)** (`tuya-wifi-powerstrip-lan`) —
   Tuya Wi-Fi power strips (Smart Life): each outlet and the USB ports,
-  over Tuya's local LAN protocol (3.1, 3.3, 3.5).
+  over Tuya's local LAN protocol (3.1, 3.3, 3.4, 3.5).
 - **[se-modbus-driver](se-modbus-driver/)** (`se-modbus-tcp`) —
   SolarEdge inverter, over local Modbus TCP (SunSpec).
 - **[rainmachine-driver](rainmachine-driver/)** (`rainmachine-lan`) —

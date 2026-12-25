@@ -1,5 +1,5 @@
 --- Tuya WiFi power strip (switched outlets + USB) over the local Tuya LAN
---- protocol (3.1, 3.3 or 3.5, learned per strip). The strip device holds
+--- protocol (3.1, 3.3, 3.4 or 3.5, learned per strip). The strip device holds
 --- the settings and an "all outlets" switch; each outlet and the USB ports
 --- get their own device (created after the first good poll), so Alexa and
 --- routines can control them one by one.
@@ -221,7 +221,7 @@ local function record_failure(driver, strip, err)
   end
   if failures >= OFFLINE_AFTER_FAILURES then
     mark_offline(driver, strip, failures .. " polls in a row failed: " .. tostring(err)
-      .. ". Check the IP address and that the strip has power")
+      .. ". Check the IP address, the Local Key and that the strip has power")
   end
 end
 

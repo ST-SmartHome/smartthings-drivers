@@ -7,6 +7,7 @@
 local socket = require "cosock.socket"
 local log = require "log"
 local Tuya = require "tuya_protocol"
+local Tuya34 = require "tuya34"
 local Tuya35 = require "tuya35"
 local json_null = (require "dkjson").null
 
@@ -18,7 +19,7 @@ local sequence = 0
 -- Lua 5.3 doesn't seed math.random; 3.5's GCM IVs and nonces need it.
 math.randomseed(math.floor((socket.gettime() * 1000000) % 2147483647))
 
--- Protocol per fan ("3.3" or "3.5"), keyed by ip|device_id, learned at
+-- Protocol per strip ("3.1", "3.3", "3.4" or "3.5"), keyed by ip|device_id, learned at
 -- runtime (2026-10-09). Not a preference: the existing protocolVersion
 -- preference was never read by the driver, and editing a live profile's
 -- preferences is risky (it can reset saved values). A fan is marked 3.5
@@ -74,12 +75,18 @@ local function read_frame35(sock)
   return header .. rest
 end
 
---- Protocol 3.5: opens a connection, negotiates a session key, sends one
---- command and returns the parsed reply to it. Returns reply, or nil, error,
---- handshake_ok.
-local send35_session
+-- The two protocols with a session key: same steps, different framing.
+local SESSION_PROTOCOLS = {
+  ["3.4"] = { codec = Tuya34, read_frame = read_frame },
+  ["3.5"] = { codec = Tuya35, read_frame = read_frame35 },
+}
 
-local function send35(ip, local_key, command, plaintext, timeout_sec)
+--- Protocols 3.4 and 3.5: opens a connection, negotiates a session key,
+--- sends one command and returns the parsed reply to it. Returns reply, or
+--- nil, error, handshake_ok.
+local run_session
+
+local function send_session(version, ip, local_key, command, plaintext, timeout_sec)
   local sock, err = socket.tcp()
   if not sock then
     return nil, "socket create failed: " .. tostring(err)
@@ -94,24 +101,25 @@ local function send35(ip, local_key, command, plaintext, timeout_sec)
   -- Whatever happens in the session (even an unexpected error, e.g. a key
   -- the cipher rejects), the connection is closed: these modules accept
   -- one local connection at a time.
-  local ok2, reply, reply_err, handshake = pcall(send35_session, sock, ip, local_key, command, plaintext)
+  local ok2, reply, reply_err, handshake = pcall(run_session, version, sock, ip, local_key, command, plaintext)
   sock:close()
   if not ok2 then
-    return nil, "3.5 session failed: " .. tostring(reply)
+    return nil, version .. " session failed: " .. tostring(reply)
   end
   return reply, reply_err, handshake
 end
 
-send35_session = function(sock, ip, local_key, command, plaintext)
+run_session = function(version, sock, ip, local_key, command, plaintext)
+  local codec, read_one = SESSION_PROTOCOLS[version].codec, SESSION_PROTOCOLS[version].read_frame
   local function send(bytes) return sock:send(bytes) end
-  local function read() return read_frame35(sock) end
+  local function read() return read_one(sock) end
 
-  local session_key, neg_err, handshake_ok = Tuya35.negotiate(send, read, local_key, next_sequence)
+  local session_key, neg_err, handshake_ok = codec.negotiate(send, read, local_key, next_sequence)
   if not session_key then
     return nil, neg_err, handshake_ok
   end
 
-  local sent, send_err = sock:send(Tuya35.encode(command, next_sequence(), plaintext, session_key))
+  local sent, send_err = sock:send(codec.encode(command, next_sequence(), plaintext, session_key))
   if not sent then
     return nil, "send failed: " .. tostring(send_err), true
   end
@@ -119,18 +127,18 @@ send35_session = function(sock, ip, local_key, command, plaintext)
   -- The reply to our command can be preceded by an unsolicited status push
   -- (0x08); skip anything that isn't the reply, up to a few frames.
   for _ = 1, 4 do
-    local frame, read_err = read_frame35(sock)
+    local frame, read_err = read_one(sock)
     if not frame then
       return nil, read_err, true
     end
-    local reply_command, reply = Tuya35.decode(frame, session_key)
+    local reply_command, reply = codec.decode(frame, session_key)
     if not reply_command then
       -- The handshake already proved the key, so a frame this session key
       -- can't read (e.g. a push under the local key) is skipped, and never
       -- reported as "decrypt failed" (which would mean a wrong key).
-      log.debug("Tuya strip at " .. ip .. ": skipping an unreadable 3.5 frame (" .. tostring(reply) .. ")")
+      log.debug("Tuya strip at " .. ip .. ": skipping an unreadable " .. version .. " frame (" .. tostring(reply) .. ")")
     elseif reply_command == command then
-      return Tuya35.parse_payload(reply), nil, true
+      return codec.parse_payload(reply), nil, true
     end
   end
   return nil, "no reply to command " .. command, true
@@ -356,24 +364,25 @@ local function set_dps33(ip, local_key, device_id, dps, timeout_sec)
   return true
 end
 
-local function query_status35(ip, local_key, timeout_sec)
-  local reply, err, handshake_ok = send35(ip, local_key, Tuya35.COMMAND.DP_QUERY_NEW,
-    Tuya35.query_plaintext(), timeout_sec)
+local function query_status_session(version, ip, local_key, timeout_sec)
+  local codec = SESSION_PROTOCOLS[version].codec
+  local reply, err, handshake_ok = send_session(version, ip, local_key, codec.COMMAND.DP_QUERY_NEW,
+    codec.query_plaintext(), timeout_sec)
   if not reply then
     return nil, err, handshake_ok
   end
   if type(reply) ~= "table" or type(reply.dps) ~= "table" then
-    return nil, "3.5 status reply had no dps field", true
+    return nil, version .. " status reply had no dps field", true
   end
   return reply.dps, nil, true
 end
 
 --- Queries current status of all DPs. Returns a table of {[dp_id_string] = value}.
---- Picks 3.3 or 3.5 per fan (see protocol_for above).
+--- Picks the protocol per strip (see protocol_for above).
 function TuyaClient.query_status(ip, local_key, device_id, timeout_sec)
   local id = ip .. "|" .. device_id
-  if protocol_for[id] == "3.5" then
-    return query_status35(ip, local_key, timeout_sec)
+  if SESSION_PROTOCOLS[protocol_for[id]] then
+    return query_status_session(protocol_for[id], ip, local_key, timeout_sec)
   end
   if protocol_for[id] == "3.1" then
     return query_status31(ip, local_key, device_id, timeout_sec)
@@ -407,7 +416,7 @@ function TuyaClient.query_status(ip, local_key, device_id, timeout_sec)
   -- not a protocol mismatch, so they never trigger a 3.5 attempt.
   if protocol_for[id] == nil and tostring(err):find("timeout")
       and not tostring(err):find("connect failed", 1, true) then
-    local dps35, err35, handshake_ok = query_status35(ip, local_key, timeout_sec)
+    local dps35, err35, handshake_ok = query_status_session("3.5", ip, local_key, timeout_sec)
     if handshake_ok then
       protocol_for[id] = "3.5"
       log.info("Tuya strip at " .. ip .. " speaks Tuya protocol 3.5; using it from now on")
@@ -423,6 +432,24 @@ function TuyaClient.query_status(ip, local_key, device_id, timeout_sec)
     if not handshake_ok and (tostring(err35):find("3.5 decrypt failed", 1, true)
         or tostring(err35):find("HMAC", 1, true)) then
       return nil, err35
+    end
+  end
+
+  -- A 3.4 module ignores a 3.3 query or closes the connection on it. Tried
+  -- last; its handshake proves the protocol, as with 3.5.
+  if protocol_for[id] == nil and (tostring(err):find("timeout") or tostring(err):find("closed")
+      or tostring(err):find("reset")) and not tostring(err):find("connect failed", 1, true) then
+    local dps34, err34, handshake_ok = query_status_session("3.4", ip, local_key, timeout_sec)
+    if handshake_ok then
+      protocol_for[id] = "3.4"
+      log.info("Tuya strip at " .. ip .. " speaks Tuya protocol 3.4; using it from now on")
+    end
+    if dps34 then
+      return dps34
+    end
+    log.debug("3.4 attempt at " .. ip .. " failed too: " .. tostring(err34))
+    if handshake_ok or tostring(err34):find("HMAC", 1, true) then
+      return nil, err34
     end
   end
   return nil, err
@@ -448,9 +475,10 @@ function TuyaClient.set_dps(ip, local_key, device_id, dps, timeout_sec)
   if protocol_for[id] == "3.1" then
     return set_dps31(ip, local_key, device_id, dps, timeout_sec)
   end
-  if protocol_for[id] == "3.5" then
-    local reply, err = send35(ip, local_key, Tuya35.COMMAND.CONTROL_NEW,
-      Tuya35.control_plaintext(dps), timeout_sec)
+  local session = SESSION_PROTOCOLS[protocol_for[id]]
+  if session then
+    local reply, err = send_session(protocol_for[id], ip, local_key, session.codec.COMMAND.CONTROL_NEW,
+      session.codec.control_plaintext(dps), timeout_sec)
     if not reply then
       return nil, err
     end
@@ -469,7 +497,7 @@ function TuyaClient.forget(ip, device_id)
   end
 end
 
---- The protocol learned for a device ("3.1", "3.3", "3.5") or nil.
+--- The protocol learned for a device ("3.1", "3.3", "3.4", "3.5") or nil.
 function TuyaClient.protocol(ip, device_id)
   return ip and device_id and protocol_for[ip .. "|" .. device_id] or nil
 end
