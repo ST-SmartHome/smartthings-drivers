@@ -13,6 +13,13 @@ local json = require "dkjson"
 local TuyaClient = require "tuya_client"
 local discovery = require "discovery"
 
+-- "device22" modules only report the data points they are asked for: ask
+-- for every one the settings allow (outlets 1-8, USB up to 20).
+TuyaClient.device22_dps = {}
+for i = 1, 20 do
+  TuyaClient.device22_dps[i] = tostring(i)
+end
+
 local ADD_ANOTHER_CAP = capabilities["aboutisland47519.addAnotherDevice"]
 local OUTLET_PROFILE = "tuya-powerstrip-outlet.v1"
 -- v2: the strip's own screen also has one switch section per outlet and
@@ -26,12 +33,24 @@ local STRIP_NOADD_PROFILE = "tuya-powerstrip-noadd.v3"
 -- created again, until "Separate Outlet Devices" is turned off and on.
 local REMOVED_DPS_FIELD = "removed_dps"
 
+-- Configured data points the strip doesn't report (persisted on the
+-- strip): their rows are hidden. Only after several good polls in a row
+-- AND some minutes without them, as replies can be incomplete for a while
+-- (and Refresh polls too).
+local HIDDEN_DPS_FIELD = "hidden_dps"
+local MISSING_FIELD = "missing_dps"
+local HIDE_AFTER_POLLS = 5
+local NOT_SWITCHES_FIELD = "not_switches"
+local HIDE_AFTER_SECONDS = 300
+
 local POLL_TIMER_FIELD = "poll_timer"
 local FAILURES_FIELD = "consecutive_poll_failures"
 local OFFLINE_FIELD = "marked_offline"
 local KEY_BACKOFF_UNTIL_FIELD = "key_backoff_until"
 local CHILD_REQUESTED_FIELD = "child_requested_at"
 local APPLIED_PROFILE_FIELD = "applied_profile"
+local PROFILE_REQUESTED_FIELD = "profile_requested_at"
+local PROFILE_RETRY_SECONDS = 600
 local KEY_BACKOFF_SECONDS = 300
 local OFFLINE_AFTER_FAILURES = 3
 local WRITE_MAX_ATTEMPTS = 4
@@ -97,6 +116,8 @@ local function settings(strip)
   for i = 1, math.max(1, math.min(8, outlets)) do
     dps[#dps + 1] = tostring(i)
   end
+  -- A USB data point within the outlets counts as an outlet (no USB row),
+  -- e.g. more outlets set while USB is still on its default.
   local overlap = usb > 0 and usb <= #dps
   if usb > 0 and not overlap then
     dps[#dps + 1] = tostring(usb)
@@ -112,6 +133,7 @@ local function settings(strip)
     usb_dp = (usb > 0 and not overlap) and tostring(usb) or nil,
     usb_overlap = overlap and usb or nil,
     dps = dps,
+    hidden = strip:get_field(HIDDEN_DPS_FIELD) or {},
   }
 end
 
@@ -128,9 +150,6 @@ local function settings_problem(s)
   end
   if #s.local_key ~= 16 then
     return "Local Key is " .. #s.local_key .. " bytes, not 16"
-  end
-  if s.usb_overlap then
-    return "USB Data Point (" .. s.usb_overlap .. ") is one of the outlets; set it above Number of Outlets, or 0"
   end
   return nil
 end
@@ -208,12 +227,28 @@ end
 
 -- ===== State =====
 
+--- Only the on/off data points of a status reply. Others (timers, power
+--- readings...) are remembered, so they are never switched.
+local function switches_only(strip, dps)
+  local out, others = {}, {}
+  for dp, value in pairs(dps) do
+    if type(value) == "boolean" then
+      out[dp] = value
+    else
+      others[dp] = true
+    end
+  end
+  strip:set_field(NOT_SWITCHES_FIELD, others)
+  return out
+end
+
 local function apply_status(driver, strip, dps)
   local s = settings(strip)
-  local any_on = false
+  local any_on, any = false, false
   for _, dp in ipairs(s.dps) do
     local value = dps[dp]
     if value ~= nil then
+      any = true
       any_on = any_on or value == true
       local comp = strip.profile and strip.profile.components and strip.profile.components[component_for(s, dp)]
       if comp then
@@ -230,7 +265,9 @@ local function apply_status(driver, strip, dps)
       end
     end
   end
-  strip:emit_event(capabilities.switch.switch(any_on and "on" or "off"))
+  if any then
+    strip:emit_event(capabilities.switch.switch(any_on and "on" or "off"))
+  end
 end
 
 --- Creates the outlet/USB devices the strip reports and doesn't have yet.
@@ -309,35 +346,80 @@ end
 
 local function ensure_profile(strip)
   local s = settings(strip)
-  if s.usb_overlap then
-    return -- a settings problem (often half-way through editing them)
+  local comps = strip.profile and strip.profile.components or {}
+  local outlets = #s.dps - (s.usb_dp and 1 or 0)
+  -- The layouts are numbered 1 to n, so only the last outlets can be hidden.
+  while outlets > 1 and s.hidden[tostring(outlets)] do
+    outlets = outlets - 1
   end
-  local usb = s.usb_dp ~= nil
-  local outlets = #s.dps - (usb and 1 or 0)
+  local usb = s.usb_dp ~= nil and not s.hidden[s.usb_dp]
   local add_button = not (strip.preferences and strip.preferences.hideAddDevice)
   local target = strip_profile(outlets, usb, add_button)
+  -- v2 has the sections but lacks the childDevices setting.
+  local matches = strip.preferences ~= nil and strip.preferences.childDevices ~= nil
+    and (comps.usb ~= nil) == usb and (comps.management ~= nil) == add_button
+  for i = 1, 8 do
+    matches = matches and (comps["outlet" .. i] ~= nil) == (i <= outlets)
+  end
   local applied = strip:get_field(APPLIED_PROFILE_FIELD)
-  if applied == target then
+  if applied == nil and matches then
+    strip:set_field(APPLIED_PROFILE_FIELD, target)
     return
   end
-  -- Nothing requested since the driver started: the device's own layout
-  -- tells. Later it can still be the old one while a switch is under way.
-  if applied == nil then
-    local comps = strip.profile and strip.profile.components or {}
-    -- v2 has the sections but lacks the childDevices setting.
-    local matches = strip.preferences ~= nil and strip.preferences.childDevices ~= nil
-      and (comps.usb ~= nil) == usb and (comps.management ~= nil) == add_button
-    for i = 1, 8 do
-      matches = matches and (comps["outlet" .. i] ~= nil) == (i <= outlets)
-    end
-    if matches then
-      strip:set_field(APPLIED_PROFILE_FIELD, target)
-      return
-    end
+  -- Already requested: done, or still under way (asked again if it never
+  -- arrives). A match with another request under way isn't trusted.
+  if applied == target and (matches
+    or os.time() - (strip:get_field(PROFILE_REQUESTED_FIELD) or 0) < PROFILE_RETRY_SECONDS) then
+    return
   end
   log.info("Tuya strip " .. tostring(strip.label) .. ": switching to profile " .. target)
-  strip:try_update_metadata({ profile = target })
   strip:set_field(APPLIED_PROFILE_FIELD, target)
+  strip:set_field(PROFILE_REQUESTED_FIELD, os.time())
+  local ok, err = pcall(strip.try_update_metadata, strip, { profile = target })
+  if not ok then
+    log.error("Tuya strip " .. tostring(strip.label) .. ": switching the profile failed: " .. tostring(err))
+  end
+end
+
+--- Hides the rows of configured data points the strip doesn't have, and
+--- shows them again as soon as it reports them.
+local function track_reported(strip, dps)
+  local s = settings(strip)
+  local any = false
+  for _, dp in ipairs(s.dps) do
+    any = any or dps[dp] ~= nil
+  end
+  if not any then
+    return -- says nothing about the strip's outlets
+  end
+  local missing = strip:get_field(MISSING_FIELD) or {}
+  local hidden, changed = {}, false
+  for _, dp in ipairs(s.dps) do
+    if dps[dp] ~= nil then
+      missing[dp] = nil
+      changed = changed or s.hidden[dp] == true
+    else
+      local m = missing[dp] or { polls = 0, since = os.time() }
+      m.polls = m.polls + 1
+      missing[dp] = m
+      if s.hidden[dp] or (m.polls >= HIDE_AFTER_POLLS and os.time() - m.since >= HIDE_AFTER_SECONDS) then
+        hidden[dp] = true
+        changed = changed or not s.hidden[dp]
+      end
+    end
+  end
+  strip:set_field(MISSING_FIELD, missing)
+  if changed then
+    local list = {}
+    for _, dp in ipairs(s.dps) do
+      if hidden[dp] then
+        list[#list + 1] = dp
+      end
+    end
+    log.info("Tuya strip " .. tostring(strip.label) .. ": data points set but not reported by the strip: "
+      .. (#list > 0 and table.concat(list, ", ") or "none"))
+    strip:set_field(HIDDEN_DPS_FIELD, hidden, { persist = true })
+  end
 end
 
 -- ===== Polling =====
@@ -368,8 +450,11 @@ local function poll_once(driver, strip)
     end
     mark_online(driver, strip)
     log.info("Tuya strip status (" .. tostring(strip.label) .. "): " .. json.encode(dps))
+    dps = switches_only(strip, dps)
     apply_status(driver, strip, dps)
     ensure_children(driver, strip, dps)
+    track_reported(strip, dps)
+    ensure_profile(strip)
   end)
   if not ok then
     log.error("Tuya strip poll crashed: " .. tostring(err))
@@ -383,6 +468,10 @@ local function start_polling(driver, strip)
     strip:set_field(POLL_TIMER_FIELD, nil)
   end
   local s = settings(strip)
+  if s.usb_overlap then
+    log.warn("Tuya strip " .. tostring(strip.label) .. ": USB Data Point " .. s.usb_overlap
+      .. " is one of the outlets, so it's shown as Outlet " .. s.usb_overlap .. "; set it above Number of Outlets for a USB row, or to 0")
+  end
   timer = strip.thread:call_on_schedule(s.poll_interval, function()
     poll_once(driver, strip)
   end, "tuyastrip_poll")
@@ -444,18 +533,23 @@ local function send_dps(driver, strip, dps)
           local status, query_err = TuyaClient.query_status(s.ip, s.local_key, s.device_id, 5)
           if status then
             mark_online(driver, strip)
+            status = switches_only(strip, status)
             apply_status(driver, strip, status)
-            local all = true
+            local all, wrong = true, false
             for dp, value in pairs(now) do
               if status[dp] ~= value then
                 all = false
+                wrong = wrong or status[dp] ~= nil
               end
             end
             if all then
               log.info(string.format("Tuya strip write %s verified on attempt %d (%s)", wanted, attempt, label))
               return
             end
-            not_applied = not_applied + 1
+            -- A data point missing from the reply says nothing about the key.
+            if wrong then
+              not_applied = not_applied + 1
+            end
             log.warn(string.format("Tuya strip write %s not applied (read back %s), attempt %d/%d (%s)",
               wanted, json.encode(status), attempt, WRITE_MAX_ATTEMPTS, label))
           else
@@ -501,6 +595,7 @@ local function switch_to(driver, device, on, component)
   end
   local dps = {}
   local s = settings(strip)
+  local not_switches = strip:get_field(NOT_SWITCHES_FIELD) or {}
   if is_child(device) then
     dps[child_dp(device)] = on
   elseif component == "usb" then
@@ -518,10 +613,24 @@ local function switch_to(driver, device, on, component)
     dps[dp] = on
   else
     -- The strip's own switch: every outlet and the USB ports, like the
-    -- app's All on / All off.
-    for _, dp in ipairs(settings(strip).dps) do
-      dps[dp] = on
+    -- app's All on / All off (not the ones the strip doesn't have: those
+    -- could never be verified).
+    for _, dp in ipairs(s.dps) do
+      if not s.hidden[dp] and not not_switches[dp] then
+        dps[dp] = on
+      end
     end
+  end
+  if component ~= "main" or is_child(device) then
+    for dp in pairs(dps) do
+      if s.hidden[dp] or not_switches[dp] then
+        log.warn("Tuya strip (" .. tostring(strip.label) .. "): the strip has no switch on data point " .. dp .. "; nothing switched")
+        return
+      end
+    end
+  end
+  if next(dps) == nil then
+    return
   end
   send_dps(driver, strip, dps)
 end
@@ -553,7 +662,14 @@ local function info_changed(driver, device, event, args)
   end
   local old = args and args.old_st_store and args.old_st_store.preferences or {}
   local new = device.preferences or {}
-  if old.hideAddDevice ~= new.hideAddDevice or old.outlets ~= new.outlets or old.usbDp ~= new.usbDp then
+  -- Another strip or other outlet settings: check again what it reports.
+  if old.outlets ~= new.outlets or old.usbDp ~= new.usbDp or old.deviceId ~= new.deviceId
+    or old.ipAddress ~= new.ipAddress then
+    device:set_field(HIDDEN_DPS_FIELD, nil, { persist = true })
+    device:set_field(MISSING_FIELD, nil)
+    ensure_profile(device)
+  end
+  if old.hideAddDevice ~= new.hideAddDevice then
     ensure_profile(device)
   end
   -- A new layout starts with empty rows: fill them now.

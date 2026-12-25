@@ -6,7 +6,7 @@ Not for Zigbee Tuya strips (e.g. `TS011F`): those pair to the hub directly and u
 
 ## Features
 
-- One device per strip with an **All** switch plus a switch for each outlet and the USB ports on its own screen. The screen shows only the outlets you've set (1 to 8), and USB if it has a data point.
+- One device per strip with an **All** switch plus a switch for each outlet and the USB ports on its own screen. The screen shows only the outlets you've set (1 to 8), and USB if it has a data point. Outlets or USB the strip doesn't have are hidden automatically after about 5 minutes.
 - **Separate Outlet Devices** (on by default): each outlet and the USB ports also get their own SmartThings device, so Alexa, Google and routines can switch them one by one. A device you delete stays deleted; turning the setting off and on brings them all back.
 - Multiple strips, via an "Add another device" button.
 - Commands are retried and verified by reading the state back; the latest command for an outlet wins.
@@ -34,12 +34,13 @@ The common layout, configurable in the settings:
 | 1–4 | bool | Outlet 1–4 |
 | 5 | bool | USB |
 
-Strips with a different number of outlets work by changing **Number of Outlets**; a USB group on another data point by changing **USB Data Point**.
+Strips with a different number of outlets work by changing **Number of Outlets**; a USB group on another data point by changing **USB Data Point**. A USB data point that is also one of the outlets is shown as that outlet. Only on/off data points are shown; timers and power readings are ignored.
 
 ## Behaviour notes
 
 - With protocol 3.1 the strip answers status requests unencrypted, so a wrong local key isn't noticed until commands are refused. The driver then marks the strip offline with a hint to check the key.
 - The strip's own timers and schedules aren't exposed; use SmartThings routines instead.
+- After a layout change the SmartThings app can keep showing the old rows. Pull down to refresh on the device's page, or close and reopen the app.
 
 ## Limitations
 
