@@ -9,7 +9,8 @@ local log = require "log"
 local Tuya = require "tuya_protocol"
 local Tuya34 = require "tuya34"
 local Tuya35 = require "tuya35"
-local json_null = (require "dkjson").null
+local json = require "dkjson"
+local json_null = json.null
 
 local TUYA_PORT = 6668
 
@@ -81,12 +82,28 @@ local SESSION_PROTOCOLS = {
   ["3.5"] = { codec = Tuya35, read_frame = read_frame35 },
 }
 
+--- The data points in a parsed 3.4/3.5 reply, or nil. Some modules put them
+--- one level down, in {"data":{"dps":{..}}}.
+local function session_dps(reply)
+  if type(reply) ~= "table" then
+    return nil
+  end
+  if type(reply.dps) == "table" then
+    return reply.dps
+  end
+  if type(reply.data) == "table" and type(reply.data.dps) == "table" then
+    return reply.data.dps
+  end
+  return nil
+end
+
 --- Protocols 3.4 and 3.5: opens a connection, negotiates a session key,
 --- sends one command and returns the parsed reply to it. Returns reply, or
---- nil, error, handshake_ok.
+--- nil, error, handshake_ok. `want_dps`: the command is a device22 status
+--- query, see run_session.
 local run_session
 
-local function send_session(version, ip, local_key, command, plaintext, timeout_sec)
+local function send_session(version, ip, local_key, command, plaintext, timeout_sec, want_dps)
   local sock, err = socket.tcp()
   if not sock then
     return nil, "socket create failed: " .. tostring(err)
@@ -101,7 +118,7 @@ local function send_session(version, ip, local_key, command, plaintext, timeout_
   -- Whatever happens in the session (even an unexpected error, e.g. a key
   -- the cipher rejects), the connection is closed: these modules accept
   -- one local connection at a time.
-  local ok2, reply, reply_err, handshake = pcall(run_session, version, sock, ip, local_key, command, plaintext)
+  local ok2, reply, reply_err, handshake = pcall(run_session, version, sock, ip, local_key, command, plaintext, want_dps)
   sock:close()
   if not ok2 then
     return nil, version .. " session failed: " .. tostring(reply)
@@ -109,7 +126,7 @@ local function send_session(version, ip, local_key, command, plaintext, timeout_
   return reply, reply_err, handshake
 end
 
-run_session = function(version, sock, ip, local_key, command, plaintext)
+run_session = function(version, sock, ip, local_key, command, plaintext, want_dps)
   local codec, read_one = SESSION_PROTOCOLS[version].codec, SESSION_PROTOCOLS[version].read_frame
   local function send(bytes) return sock:send(bytes) end
   local function read() return read_one(sock) end
@@ -137,6 +154,16 @@ run_session = function(version, sock, ip, local_key, command, plaintext)
       -- can't read (e.g. a push under the local key) is skipped, and never
       -- reported as "decrypt failed" (which would mean a wrong key).
       log.debug("Tuya strip at " .. ip .. ": skipping an unreadable " .. version .. " frame (" .. tostring(reply) .. ")")
+    elseif want_dps then
+      -- A device22 query is a CONTROL_NEW, which can be acknowledged with an
+      -- empty reply before the status arrives as a push (0x08): wait for the
+      -- data points, or for an error text.
+      if reply_command == command or reply_command == codec.COMMAND.STATUS then
+        local parsed = codec.parse_payload(reply)
+        if session_dps(parsed) or type(parsed) == "string" then
+          return parsed, nil, true
+        end
+      end
     elseif reply_command == command then
       return codec.parse_payload(reply), nil, true
     end
@@ -364,17 +391,59 @@ local function set_dps33(ip, local_key, device_id, dps, timeout_sec)
   return true
 end
 
-local function query_status_session(version, ip, local_key, timeout_sec)
+--- The device22 status query over 3.4/3.5 (as tinytuya sends it on 3.4):
+--- CONTROL_NEW listing the data points as null.
+local function query_device22_session(version, ip, local_key, device_id, timeout_sec)
+  local codec = SESSION_PROTOCOLS[version].codec
+  local dps = {}
+  for _, dp in ipairs(TuyaClient.device22_dps) do
+    dps[dp] = json_null
+  end
+  local plaintext = version .. string.rep("\0", 12) .. json.encode({
+    gwId = device_id, devId = device_id, uid = device_id, t = tostring(os.time()), dps = dps,
+  })
+  local reply, err, handshake_ok = send_session(version, ip, local_key, codec.COMMAND.CONTROL_NEW,
+    plaintext, timeout_sec, true)
+  if not reply then
+    return nil, err, handshake_ok
+  end
+  local found = session_dps(reply)
+  if found then
+    return found, nil, true
+  end
+  return nil, "device rejected the request (wrong Device ID?): " .. tostring(reply):sub(1, 60), true
+end
+
+local function query_status_session(version, ip, local_key, device_id, timeout_sec)
+  local id = ip .. "|" .. device_id
+  if device22_for[id] then
+    return query_device22_session(version, ip, local_key, device_id, timeout_sec)
+  end
   local codec = SESSION_PROTOCOLS[version].codec
   local reply, err, handshake_ok = send_session(version, ip, local_key, codec.COMMAND.DP_QUERY_NEW,
     codec.query_plaintext(), timeout_sec)
   if not reply then
     return nil, err, handshake_ok
   end
-  if type(reply) ~= "table" or type(reply.dps) ~= "table" then
-    return nil, version .. " status reply had no dps field", true
+  local dps = session_dps(reply)
+  if dps then
+    return dps, nil, true
   end
-  return reply.dps, nil, true
+  if type(reply) == "string" and reply:lower():find("unvalid", 1, true) then
+    -- A device22 module, as in query_status33: remembered once it answers.
+    log.info("Tuya strip at " .. ip .. " refused the " .. version .. " status query (" .. reply:sub(1, 40)
+      .. "); trying the device22 query")
+    local dps22, err22 = query_device22_session(version, ip, local_key, device_id, timeout_sec)
+    if dps22 then
+      device22_for[id] = true
+      log.info("Tuya strip at " .. ip .. " answers the device22 query; using it from now on")
+      return dps22, nil, true
+    end
+    log.debug("device22 query at " .. ip .. " failed too: " .. tostring(err22))
+    return nil, err22, true
+  end
+  return nil, version .. " status reply had no dps field"
+    .. (type(reply) == "string" and " (" .. reply:sub(1, 40) .. ")" or ""), true
 end
 
 --- Queries current status of all DPs. Returns a table of {[dp_id_string] = value}.
@@ -382,7 +451,7 @@ end
 function TuyaClient.query_status(ip, local_key, device_id, timeout_sec)
   local id = ip .. "|" .. device_id
   if SESSION_PROTOCOLS[protocol_for[id]] then
-    return query_status_session(protocol_for[id], ip, local_key, timeout_sec)
+    return query_status_session(protocol_for[id], ip, local_key, device_id, timeout_sec)
   end
   if protocol_for[id] == "3.1" then
     return query_status31(ip, local_key, device_id, timeout_sec)
@@ -416,7 +485,7 @@ function TuyaClient.query_status(ip, local_key, device_id, timeout_sec)
   -- not a protocol mismatch, so they never trigger a 3.5 attempt.
   if protocol_for[id] == nil and tostring(err):find("timeout")
       and not tostring(err):find("connect failed", 1, true) then
-    local dps35, err35, handshake_ok = query_status_session("3.5", ip, local_key, timeout_sec)
+    local dps35, err35, handshake_ok = query_status_session("3.5", ip, local_key, device_id, timeout_sec)
     if handshake_ok then
       protocol_for[id] = "3.5"
       log.info("Tuya strip at " .. ip .. " speaks Tuya protocol 3.5; using it from now on")
@@ -439,7 +508,7 @@ function TuyaClient.query_status(ip, local_key, device_id, timeout_sec)
   -- last; its handshake proves the protocol, as with 3.5.
   if protocol_for[id] == nil and (tostring(err):find("timeout") or tostring(err):find("closed")
       or tostring(err):find("reset")) and not tostring(err):find("connect failed", 1, true) then
-    local dps34, err34, handshake_ok = query_status_session("3.4", ip, local_key, timeout_sec)
+    local dps34, err34, handshake_ok = query_status_session("3.4", ip, local_key, device_id, timeout_sec)
     if handshake_ok then
       protocol_for[id] = "3.4"
       log.info("Tuya strip at " .. ip .. " speaks Tuya protocol 3.4; using it from now on")
@@ -451,6 +520,20 @@ function TuyaClient.query_status(ip, local_key, device_id, timeout_sec)
     if handshake_ok or tostring(err34):find("HMAC", 1, true) then
       return nil, err34
     end
+  end
+
+  -- Some 3.1 modules ignore a query they can't read instead of answering it.
+  -- Tried last; only a real status in plain JSON proves 3.1, any other reply
+  -- is just logged.
+  if protocol_for[id] == nil and tostring(err):find("timeout")
+      and not tostring(err):find("connect failed", 1, true) then
+    local dps31, err31 = query_status31(ip, local_key, device_id, timeout_sec)
+    if dps31 then
+      protocol_for[id] = "3.1"
+      log.info("Tuya strip at " .. ip .. " speaks Tuya protocol 3.1; using it from now on")
+      return dps31
+    end
+    log.info("Tuya strip at " .. ip .. ": no answer to any protocol (3.1: " .. tostring(err31) .. ")")
   end
   return nil, err
 end

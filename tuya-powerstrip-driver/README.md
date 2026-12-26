@@ -44,7 +44,7 @@ Strips with a different number of outlets work by changing **Number of Outlets**
 
 ## Limitations
 
-- Protocol 3.4 has only been tested against a simulated device so far.
+- Protocol 3.4, and the alternative status query some modules need on 3.4 and 3.5, have only been tested against a simulated device so far.
 - No power monitoring (only switches).
 - A strip accepts one local connection at a time. Other local clients (e.g. Home Assistant) can collide with the driver.
 
