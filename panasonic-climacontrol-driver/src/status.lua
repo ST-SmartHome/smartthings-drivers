@@ -249,6 +249,34 @@ function Status.windows(data)
   return list
 end
 
+--- After a restart the module answers before it has measured everything: for
+--- about half a minute the room temperature is wrong (12-17 C, then 32-34 C),
+--- and a wireless sensor it hasn't heard from yet has battery 0, which can last
+--- minutes. Takes those readings out of parsed, so the last real ones stay;
+--- the rest of the status is right from the first answer.
+--- Returns the seconds until the room temperature can be used, or nil.
+local ROOM_READY_SECONDS = 60
+local SENSORS_READY_SECONDS = 600   -- from then on, battery 0 is a flat battery
+function Status.hold_unmeasured(parsed)
+  local up = parsed.uptime
+  if not up or up >= SENSORS_READY_SECONDS then
+    return nil
+  end
+  local early = up < ROOM_READY_SECONDS
+  if early then
+    parsed.room = nil
+  end
+  if early or parsed.thermo_battery == 0 then
+    parsed.thermo_temp, parsed.thermo_humidity, parsed.thermo_battery = nil, nil, nil
+  end
+  for _, w in ipairs(parsed.windows or {}) do
+    if w.battery == 0 then
+      w.unheard, w.battery = true, nil
+    end
+  end
+  return early and ROOM_READY_SECONDS - up or nil
+end
+
 --- A sensor's battery for its tile: "100 %", "12 % (replace)".
 function Status.battery_text(percent)
   local n = tonumber(percent)
@@ -338,6 +366,10 @@ function Status.firmware_text(current, latest)
     return nil
   end
   current, latest = tostring(current), latest and tostring(latest)
+  -- Until it has checked for updates, the module says 0.0.0.
+  if latest == "0.0.0" then
+    latest = nil
+  end
   if latest and latest ~= "" and latest ~= current then
     return current .. " (update available: " .. latest .. ")"
   elseif latest == current then

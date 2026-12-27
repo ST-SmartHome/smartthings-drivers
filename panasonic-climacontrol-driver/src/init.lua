@@ -114,6 +114,9 @@ local OFFLINE_AFTER_FAILURES = 3
 local REDISCOVER_AFTER_FAILURES = 2
 -- Polls without a paired thermometer before its component is removed.
 local THERMO_REMOVE_AFTER_POLLS = 3
+-- Set while a restarted module's first readings are held back: the seconds
+-- until they can be used (see Status.hold_unmeasured).
+local HOLD_FIELD = "hold_seconds"
 -- Setpoint range until the module reports its own (heatpump.coolmin/coolmax).
 local SETPOINT_MIN, SETPOINT_MAX = 16, 30
 
@@ -553,7 +556,9 @@ local function update_window_children(driver, device, windows)
           })
         end
       else
-        child_emit(child, "contact", capabilities.contactSensor.contact(w.open and "open" or "closed"))
+        if not w.unheard then
+          child_emit(child, "contact", capabilities.contactSensor.contact(w.open and "open" or "closed"))
+        end
         if w.battery then
           child_emit(child, "battery", capabilities.battery.battery({ value = w.battery, unit = "%" }))
         end
@@ -617,15 +622,21 @@ local function update_sensors(device, parsed)
     end
   end
   if has_w and #(parsed.windows or {}) > 0 then
-    local open, battery = false, nil
+    local open, battery, unheard = false, nil, false
     for _, w in ipairs(parsed.windows) do
-      open = open or w.open
+      if w.unheard then
+        unheard = true
+      else
+        open = open or w.open
+      end
       if w.battery and (not battery or w.battery < battery) then
         battery = w.battery
       end
     end
-    emit(device, "window", "contact", capabilities.contactSensor.contact(open and "open" or "closed"))
-    if battery then
+    if open or not unheard then
+      emit(device, "window", "contact", capabilities.contactSensor.contact(open and "open" or "closed"))
+    end
+    if battery and not unheard then
       emit(device, "window", "battery", SENSOR_BATTERY_CAP.sensorBattery(Status.battery_text(battery)))
     end
   end
@@ -752,6 +763,11 @@ local function poll_once(driver, device)
   if mac and not own then
     device:set_field(MAC_FIELD, mac, { persist = true })
   end
+  local hold = Status.hold_unmeasured(parsed)
+  if hold and not device:get_field(HOLD_FIELD) then
+    log.info(string.format("%s: module restarted %.0f s ago; waiting for its first measurements", device.label, parsed.uptime))
+  end
+  device:set_field(HOLD_FIELD, hold)
   if Status.unit_disconnected(parsed) then
     log.warn(device.label .. ": module is up but not connected to the air conditioner (check the CN-CNT cable)")
   end
@@ -806,6 +822,10 @@ local function poll(driver, device)
   if fast > 0 then
     device:set_field(FAST_POLLS_FIELD, fast - 1)
     interval = math.min(interval, FAST_POLL_SECONDS)
+  end
+  local hold = device:get_field(HOLD_FIELD)
+  if hold then
+    interval = math.min(interval, math.max(hold + 1, FAST_POLL_SECONDS))
   end
   schedule_poll(driver, device, interval)
 end
