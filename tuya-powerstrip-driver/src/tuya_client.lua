@@ -23,7 +23,7 @@ math.randomseed(math.floor((socket.gettime() * 1000000) % 2147483647))
 -- Protocol per strip ("3.1", "3.3", "3.4" or "3.5"), keyed by ip|device_id, learned at
 -- runtime (2026-10-09). Not a preference: the existing protocolVersion
 -- preference was never read by the driver, and editing a live profile's
--- preferences is risky (it can reset saved values). A fan is marked 3.5
+-- preferences is risky (see the top-level CLAUDE.md). A fan is marked 3.5
 -- only after a 3.5 handshake proves it holds this local_key, which a 3.3
 -- fan can never do. A fan marked 3.3 (it answered 3.3 since the driver
 -- started) is never probed with 3.5.
@@ -570,6 +570,56 @@ function TuyaClient.set_dps(ip, local_key, device_id, dps, timeout_sec)
   return set_dps33(ip, local_key, device_id, dps, timeout_sec)
 end
 
+local UPDATE_TIMEOUT_SECONDS = 0.5
+local UPDATE_MAX_FAILURES = 3
+local update_failures = {}
+
+--- Asks the module to measure the given data points (numbers) again; the
+--- next status query returns the new values. Best effort: an answer is
+--- optional, nothing is returned, and a module that keeps closing the
+--- connection on it isn't asked again until forget() or a restart. Not on
+--- 3.1, which doesn't have this command.
+function TuyaClient.request_update(ip, local_key, device_id, dp_ids)
+  local id = ip .. "|" .. device_id
+  local version = protocol_for[id]
+  if not version or version == "3.1" or (update_failures[id] or 0) >= UPDATE_MAX_FAILURES then
+    return
+  end
+  local sock = socket.tcp()
+  if not sock then
+    return
+  end
+  sock:settimeout(2)
+  if not sock:connect(ip, TUYA_PORT) then
+    sock:close() -- a network problem: the polls deal with it
+    return
+  end
+  local ok, answer_err = pcall(function()
+    local session, read_one = SESSION_PROTOCOLS[version], read_frame
+    if session then
+      read_one = session.read_frame
+      local key, err = session.codec.negotiate(function(b) return sock:send(b) end,
+        function() return read_one(sock) end, local_key, next_sequence)
+      if not key then
+        return err
+      end
+      sock:send(session.codec.encode(Tuya.COMMAND.UPDATEDPS, next_sequence(), json.encode({ dpId = dp_ids }), key))
+    else
+      sock:send(Tuya.encode(Tuya.COMMAND.UPDATEDPS, { dpId = dp_ids }, local_key, next_sequence()))
+    end
+    sock:settimeout(UPDATE_TIMEOUT_SECONDS)
+    local _, err = read_one(sock)
+    return err
+  end)
+  sock:close()
+  if not ok or (answer_err and not tostring(answer_err):find("timeout")) then
+    update_failures[id] = (update_failures[id] or 0) + 1
+    log.debug("Tuya strip at " .. ip .. ": asking for new readings failed: " .. tostring(answer_err))
+  else
+    update_failures[id] = 0
+  end
+end
+
 --- Forgets what was learned about a fan (protocol, query variant), e.g.
 --- after its settings are saved, so a module updated to another protocol
 --- is detected again without a driver restart.
@@ -577,6 +627,7 @@ function TuyaClient.forget(ip, device_id)
   if ip and device_id then
     protocol_for[ip .. "|" .. device_id] = nil
     device22_for[ip .. "|" .. device_id] = nil
+    update_failures[ip .. "|" .. device_id] = nil
   end
 end
 

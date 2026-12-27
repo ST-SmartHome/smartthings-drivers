@@ -11,6 +11,7 @@ Not for Zigbee Tuya strips (e.g. `TS011F`): those pair to the hub directly and u
 - Multiple strips, via an "Add another device" button.
 - Commands are retried and verified by reading the state back; the latest command for an outlet wins.
 - Shows **offline** if the local key or device ID is wrong, or after 3 failed polls in a row.
+- **Power Monitoring** (off by default): power, voltage and current for the whole device, if it measures them.
 - Tuya protocol 3.1, 3.3, 3.4 and 3.5, detected per strip and re-detected automatically if a firmware update changes it.
 
 ## Setup
@@ -21,7 +22,8 @@ Not for Zigbee Tuya strips (e.g. `TS011F`): those pair to the hub directly and u
 2. First strip: **Add Device → Scan Nearby**, then open the new device's settings and enter the IP, local key and device ID. Paste the key rather than typing it: phone keyboards can swap in curly quotes or dashes.
 3. Set **Number of Outlets** (default 4) and **USB Data Point** (default 5; 0 hides USB, for a strip that has none). The outlet and USB devices are created after the first good poll.
 4. More strips: press **Add another device** on any strip, then fill in the new device's settings.
-5. Optionally, turn on **Hide 'Add Another Device' Button** once all strips are added.
+5. For a plug or strip that measures power, turn on **Power Monitoring**. The readings appear within a minute or so.
+6. Optionally, turn on **Hide 'Add Another Device' Button** once all strips are added.
 
 Settings take effect immediately. Re-pairing a strip in Smart Life gives it a new local key, so run the wizard again after that.
 
@@ -34,18 +36,27 @@ The common layout, configurable in the settings:
 | 1–4 | bool | Outlet 1–4 |
 | 5 | bool | USB |
 
-Strips with a different number of outlets work by changing **Number of Outlets**; a USB group on another data point by changing **USB Data Point**. A USB data point that is also one of the outlets is shown as that outlet. Only on/off data points are shown; timers and power readings are ignored.
+Strips with a different number of outlets work by changing **Number of Outlets**; a USB group on another data point by changing **USB Data Point**. A USB data point that is also one of the outlets is shown as that outlet. Timers and other data points are ignored.
+
+Power readings, found automatically when **Power Monitoring** is on:
+
+| Current | Power | Voltage | Seen on |
+|---|---|---|---|
+| 18 | 19 | 20 | BN-LINK single plug |
+| 4 | 5 | 6 | Energizer single plug |
+| 7 | 8 | 9 | NX-SP201 double plug |
 
 ## Behaviour notes
 
 - With protocol 3.1 the strip answers status requests unencrypted, so a wrong local key isn't noticed until commands are refused. The driver then marks the strip offline with a hint to check the key.
 - The strip's own timers and schedules aren't exposed; use SmartThings routines instead.
+- The driver asks the module to measure again after each poll, as many only do so when asked. The readings are for the whole device, not each outlet. Nothing is added if no readings are found.
 - After a layout change the SmartThings app can keep showing the old rows. Pull down to refresh on the device's page, or close and reopen the app.
 
 ## Limitations
 
 - Protocol 3.4, and the alternative status query some modules need on 3.4 and 3.5, have only been tested against a simulated device so far.
-- No power monitoring (only switches).
+- No energy total (kWh), only live power, voltage and current.
 - A strip accepts one local connection at a time. Other local clients (e.g. Home Assistant) can collide with the driver.
 
 ## Source

@@ -109,6 +109,14 @@ preferences:
     minimum: 10
     maximum: 3600
     default: 30
+- title: Power Monitoring
+  name: powerMonitoring
+  description: Shows power, voltage and current for the whole device. Nothing is
+    added if the device doesn't measure them
+  required: false
+  preferenceType: boolean
+  definition:
+    default: false
 - title: Separate Outlet Devices
   name: childDevices
   description: One device per outlet and the USB ports, for Alexa and routines. Turn

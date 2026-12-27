@@ -43,6 +43,21 @@ local HIDE_AFTER_POLLS = 5
 local NOT_SWITCHES_FIELD = "not_switches"
 local HIDE_AFTER_SECONDS = 300
 
+-- Power readings ("Power Monitoring" setting), whole device only. Known
+-- numberings: 18/19/20 (seen on a real plug: 487, 404, 1195 = 0.487 A,
+-- 40.4 W, 119.5 V), 4/5/6 on older plugs, and 7/8/9 on some double plugs.
+-- Those are described as whole watts and volts, but with ranges that suit
+-- tenths, so the voltage decides (`whole`). Which one a device uses is
+-- remembered (persisted, by its place here) once it has reported it.
+local READINGS = {
+  { current = "18", power = "19", voltage = "20" },
+  { current = "4", power = "5", voltage = "6" },
+  { current = "7", power = "8", voltage = "9" },
+  { current = "7", power = "8", voltage = "9", whole = true },
+}
+local READINGS_FIELD = "readings_kind"
+local NO_READINGS_LOGGED_FIELD = "no_readings_logged"
+
 local POLL_TIMER_FIELD = "poll_timer"
 local FAILURES_FIELD = "consecutive_poll_failures"
 local OFFLINE_FIELD = "marked_offline"
@@ -270,6 +285,74 @@ local function apply_status(driver, strip, dps)
   end
 end
 
+-- ===== Power readings =====
+
+local function monitoring_wanted(strip)
+  return strip.preferences ~= nil and strip.preferences.powerMonitoring == true
+end
+
+--- The numbering of this reply's readings (index in READINGS), or nil. The
+--- voltage must look like mains (80-280 V), so timers on the same
+--- data points are never taken for readings.
+local function readings_kind(dps)
+  for kind, r in ipairs(READINGS) do
+    local volts = dps[r.voltage]
+    local scale = r.whole and 1 or 10
+    if type(dps[r.current]) == "number" and type(dps[r.power]) == "number"
+      and type(volts) == "number" and volts >= 80 * scale and volts <= 280 * scale then
+      return kind
+    end
+  end
+  return nil
+end
+
+--- `dps`: a whole status reply, before switches_only().
+local function apply_readings(strip, dps)
+  if not monitoring_wanted(strip) then
+    return
+  end
+  local kind = strip:get_field(READINGS_FIELD)
+  if not kind then
+    kind = readings_kind(dps)
+    if not kind then
+      if not strip:get_field(NO_READINGS_LOGGED_FIELD) then
+        strip:set_field(NO_READINGS_LOGGED_FIELD, true)
+        log.warn("Tuya strip " .. tostring(strip.label) .. ": Power Monitoring is on, but no power readings were found in its status")
+      end
+      return
+    end
+    strip:set_field(READINGS_FIELD, kind, { persist = true })
+    log.info("Tuya strip " .. tostring(strip.label) .. ": power readings found on data points "
+      .. READINGS[kind].current .. ", " .. READINGS[kind].power .. " and " .. READINGS[kind].voltage)
+  end
+  if not strip:supports_capability_by_id("powerMeter") then
+    return -- the layout with the readings hasn't arrived yet
+  end
+  local r = READINGS[kind]
+  local current, power, voltage = dps[r.current], dps[r.power], dps[r.voltage]
+  local scale = r.whole and 1 or 10
+  if type(power) == "number" then
+    strip:emit_event(capabilities.powerMeter.power({ value = power / scale, unit = "W" }))
+  end
+  if type(voltage) == "number" then
+    strip:emit_event(capabilities.voltageMeasurement.voltage({ value = voltage / scale, unit = "V" }))
+  end
+  if type(current) == "number" then
+    strip:emit_event(capabilities.currentMeasurement.current({ value = current / 1000, unit = "A" }))
+  end
+end
+
+--- Many modules only measure again when asked to (or while the app is
+--- open): ask after each poll, so the next one reads fresh values.
+local function request_readings(strip, s)
+  local kind = monitoring_wanted(strip) and strip:get_field(READINGS_FIELD)
+  if kind then
+    local r = READINGS[kind]
+    TuyaClient.request_update(s.ip, s.local_key, s.device_id,
+      { tonumber(r.current), tonumber(r.power), tonumber(r.voltage) })
+  end
+end
+
 --- Creates the outlet/USB devices the strip reports and doesn't have yet.
 --- Creation is asynchronous: re-requested at most every 5 minutes.
 local PRUNING_FIELD = "pruning_at"
@@ -337,11 +420,11 @@ local function ensure_children(driver, strip, dps)
 end
 
 --- The layout with exactly the configured outlets (and USB, if any).
-local function strip_profile(outlets, usb, add_button)
-  if outlets == 4 and usb then
+local function strip_profile(outlets, usb, add_button, energy)
+  if outlets == 4 and usb and not energy then
     return add_button and STRIP_PROFILE or STRIP_NOADD_PROFILE
   end
-  return "tuya-powerstrip-" .. outlets .. (usb and "-usb" or "") .. (add_button and "" or "-noadd") .. ".v1"
+  return "tuya-powerstrip-" .. outlets .. (usb and "-usb" or "") .. (energy and "-energy" or "") .. (add_button and "" or "-noadd") .. ".v1"
 end
 
 local function ensure_profile(strip)
@@ -354,10 +437,13 @@ local function ensure_profile(strip)
   end
   local usb = s.usb_dp ~= nil and not s.hidden[s.usb_dp]
   local add_button = not (strip.preferences and strip.preferences.hideAddDevice)
-  local target = strip_profile(outlets, usb, add_button)
+  -- Only once the device has reported readings: no empty rows.
+  local energy = monitoring_wanted(strip) and strip:get_field(READINGS_FIELD) ~= nil
+  local target = strip_profile(outlets, usb, add_button, energy)
   -- v2 has the sections but lacks the childDevices setting.
   local matches = strip.preferences ~= nil and strip.preferences.childDevices ~= nil
     and (comps.usb ~= nil) == usb and (comps.management ~= nil) == add_button
+    and (strip:supports_capability_by_id("powerMeter") == true) == energy
   for i = 1, 8 do
     matches = matches and (comps["outlet" .. i] ~= nil) == (i <= outlets)
   end
@@ -450,11 +536,13 @@ local function poll_once(driver, strip)
     end
     mark_online(driver, strip)
     log.info("Tuya strip status (" .. tostring(strip.label) .. "): " .. json.encode(dps))
+    apply_readings(strip, dps)
     dps = switches_only(strip, dps)
     apply_status(driver, strip, dps)
     ensure_children(driver, strip, dps)
     track_reported(strip, dps)
     ensure_profile(strip)
+    request_readings(strip, s)
   end)
   if not ok then
     log.error("Tuya strip poll crashed: " .. tostring(err))
@@ -533,6 +621,7 @@ local function send_dps(driver, strip, dps)
           local status, query_err = TuyaClient.query_status(s.ip, s.local_key, s.device_id, 5)
           if status then
             mark_online(driver, strip)
+            apply_readings(strip, status)
             status = switches_only(strip, status)
             apply_status(driver, strip, status)
             local all, wrong = true, false
@@ -669,8 +758,17 @@ local function info_changed(driver, device, event, args)
     device:set_field(MISSING_FIELD, nil)
     ensure_profile(device)
   end
+  if old.deviceId ~= new.deviceId or old.ipAddress ~= new.ipAddress then
+    device:set_field(READINGS_FIELD, nil, { persist = true })
+  end
   if old.hideAddDevice ~= new.hideAddDevice then
     ensure_profile(device)
+  end
+  -- Not a change when the setting first appears (nil to off).
+  if (old.powerMonitoring == true) ~= (new.powerMonitoring == true) then
+    device:set_field(NO_READINGS_LOGGED_FIELD, nil)
+    ensure_profile(device)
+    device.thread:queue_event(function() poll_once(driver, device) end)
   end
   -- A new layout starts with empty rows: fill them now.
   local old_profile = args and args.old_st_store and args.old_st_store.profile

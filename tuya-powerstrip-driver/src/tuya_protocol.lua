@@ -45,6 +45,7 @@ Tuya.COMMAND = {
   DP_QUERY = 0x0a,
   CONTROL_NEW = 0x0d,
   DP_QUERY_NEW = 0x10,
+  UPDATEDPS = 0x12,
 }
 
 local function u32(n)
@@ -134,6 +135,7 @@ Tuya.aes_ecb_decrypt = aes_ecb_decrypt
 local NO_HEADER_COMMANDS = {
   [Tuya.COMMAND.DP_QUERY] = true,
   [Tuya.COMMAND.DP_QUERY_NEW] = true,
+  [Tuya.COMMAND.UPDATEDPS] = true,
 }
 
 function Tuya.encode(command, payload_table, local_key, sequence)
