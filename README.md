@@ -9,9 +9,10 @@ cloud dependency once set up.
 - **[hunterpacific-driver](hunterpacific-driver/)** (`hunterpacific-tuya-lan`) —
   Hunter Pacific DC ceiling fans (e.g. Aqua DC), over Tuya's local LAN
   protocol.
-- **[tuya-powerstrip-driver](tuya-powerstrip-driver/)** (`tuya-wifi-powerstrip-lan`) —
-  Tuya Wi-Fi power strips (Smart Life): each outlet and the USB ports,
-  over Tuya's local LAN protocol (3.1, 3.3, 3.4, 3.5).
+- **[tuya-powerstrip-driver](tuya-powerstrip-driver/)** (`tuya-wifi-outlets-lan`) —
+  Tuya Wi-Fi outlets, plugs, power strips and breakers (Smart Life): on/off
+  for each outlet and optional power monitoring, over Tuya's local LAN
+  protocol (3.1, 3.3, 3.4, 3.5).
 - **[se-modbus-driver](se-modbus-driver/)** (`se-modbus-tcp`) —
   SolarEdge inverter, over local Modbus TCP (SunSpec).
 - **[rainmachine-driver](rainmachine-driver/)** (`rainmachine-lan`) —

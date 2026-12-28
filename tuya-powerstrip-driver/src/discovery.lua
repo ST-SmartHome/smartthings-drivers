@@ -21,11 +21,11 @@ function Discovery.create_device(driver, dni)
   local ok, err = driver:try_create_device({
     type = "LAN",
     device_network_id = dni,
-    label = "Tuya Power Strip",
+    label = "Tuya Wi-Fi Device",
     profile = PROFILE,
     manufacturer = "Tuya",
-    model = "WiFi Power Strip",
-    vendor_provided_label = "Tuya Power Strip",
+    model = "WiFi Outlet",
+    vendor_provided_label = "Tuya Wi-Fi Device",
   })
   if not ok and not tostring(err):find("DNI already exists") then
     log.error("Failed to create Tuya power strip device: " .. tostring(err))

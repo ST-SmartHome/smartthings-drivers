@@ -402,7 +402,7 @@ local function ensure_children(driver, strip, dps)
         label = label,
         profile = OUTLET_PROFILE,
         manufacturer = "Tuya",
-        model = dp == s.usb_dp and "Power Strip USB" or "Power Strip Outlet",
+        model = dp == s.usb_dp and "WiFi USB" or "WiFi Outlet",
         vendor_provided_label = label,
         parent_device_id = strip.id,
       })

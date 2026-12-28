@@ -79,7 +79,7 @@ components:
 preferences:
 - title: IP Address
   name: ipAddress
-  description: Local LAN IP of the strip's WiFi module, e.g. 192.168.1.100
+  description: Local LAN IP of the device's Wi-Fi module, e.g. 192.168.1.100
   required: true
   preferenceType: string
   definition:
@@ -119,7 +119,7 @@ preferences:
     default: 4
 - title: USB Data Point
   name: usbDp
-  description: Data point of the USB ports (often 5 or 7); 0 if the strip has no switchable
+  description: Data point of the USB ports (often 5 or 7); 0 if the device has no switchable
     USB
   required: true
   preferenceType: integer
@@ -129,7 +129,7 @@ preferences:
     default: 5
 - title: Poll Interval (seconds)
   name: pollInterval
-  description: How often to read the strip's status over the local connection
+  description: How often to read the device's status over the local connection
   required: true
   preferenceType: integer
   definition:
